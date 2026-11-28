@@ -1,9 +1,9 @@
-use crate::app::{Desk, Selection};
+use crate::app::{Desk, Selection, StageSelection};
 use crate::git::{Area, Change, Operation};
 use crate::theme;
 use crate::ui::{
-    ROW, centered_baseline, filter_field, fit_line, heading, paint_baseline, panel_divider,
-    save_icon_button, split_panel_height,
+    MULTI_SELECT_MODIFIER, ROW, centered_baseline, click_modifiers, filter_field, fit_line,
+    heading, paint_baseline, panel_divider, save_icon_button, split_panel_height,
 };
 use eframe::egui::{self, Align, FontId, Layout, Rect, RichText, Sense, UiBuilder, Vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -117,6 +117,19 @@ enum FileRow<'a> {
     File(&'a Change),
 }
 
+impl<'a> FileRow<'a> {
+    fn unstaged_file(&self) -> Option<&'a Change> {
+        match self {
+            Self::File(file)
+                if file.area == Area::Unstaged && FileGroup::of(file) == FileGroup::Unstaged =>
+            {
+                Some(file)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn file_filter(query: &str) -> impl Fn(&&Change) -> bool + use<> {
     let needle = query.trim().replace('\\', "/").to_lowercase();
     move |file| needle.is_empty() || file.path.to_lowercase().contains(&needle)
@@ -166,6 +179,37 @@ fn stage_selected_files(files: &[Change], selected: &BTreeSet<String>) -> Option
         .cloned()
         .collect();
     (!paths.is_empty()).then(|| Operation::Stage(paths.into_iter().collect()))
+}
+
+fn select_unstaged_range(
+    rows: &[FileRow<'_>],
+    end: usize,
+    selected: &mut BTreeSet<String>,
+    anchor: &mut Option<String>,
+) {
+    let Some(file) = rows[end].unstaged_file() else {
+        return;
+    };
+    let start = anchor
+        .as_deref()
+        .and_then(|path| {
+            rows.iter()
+                .position(|row| row.unstaged_file().is_some_and(|file| file.path == path))
+        })
+        .unwrap_or_else(|| {
+            *anchor = Some(file.path.clone());
+            end
+        });
+    select_unstaged_rows(&rows[start.min(end)..=start.max(end)], selected);
+}
+
+fn select_unstaged_rows(rows: &[FileRow<'_>], selected: &mut BTreeSet<String>) {
+    selected.clear();
+    selected.extend(
+        rows.iter()
+            .filter_map(FileRow::unstaged_file)
+            .map(|file| file.path.clone()),
+    );
 }
 
 fn file_name_and_directory(path: &str) -> (&str, &str) {
@@ -499,6 +543,7 @@ impl Desk {
         let mut open = None;
         let mut staging = None;
         let mut stage_selected = false;
+        let mut select_all = false;
         let files = if worktree {
             state.map(|state| state.changes()).unwrap_or_default()
         } else {
@@ -507,7 +552,10 @@ impl Desk {
                 .map(|details| details.files.as_slice())
                 .unwrap_or_default()
         };
-        let selected = &mut self.stage_selection;
+        let StageSelection {
+            paths: selected,
+            anchor,
+        } = &mut self.stage_selection;
         if !selected.is_empty() {
             let available: BTreeSet<_> = files
                 .iter()
@@ -539,6 +587,7 @@ impl Desk {
             .changed();
         if query_changed {
             selected.clear();
+            *anchor = None;
             stage_selected = false;
         }
         let reset_scroll = std::mem::take(&mut self.reset_file_scroll) || query_changed;
@@ -676,6 +725,17 @@ impl Desk {
                         let row_id = ui.id().with((&self.active, &file.path, file.area));
                         let response = ui.interact(rect, row_id, Sense::click());
                         let can_select = worktree && file.area == Area::Unstaged;
+                        let can_extend = can_select && entries[index].unstaged_file().is_some();
+                        if can_extend
+                            && response.has_focus()
+                            && ctx.memory(|memory| memory.allows_interaction(response.layer_id))
+                            && ctx.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)
+                            })
+                        {
+                            *anchor = Some(file.path.clone());
+                            select_all = true;
+                        }
                         let is_selected = if can_select {
                             selected.contains(&file.path)
                         } else {
@@ -740,31 +800,44 @@ impl Desk {
                         let name =
                             fit_line(painter, label, name_font.clone(), colors.text, name_width);
                         paint_baseline(painter, name_x, baseline, name, colors.text);
-                        let toggle_selection =
-                            can_select && ctx.input(|input| input.modifiers.command);
                         if response.clicked() {
-                            if toggle_selection {
+                            response.request_focus();
+                            let modifiers = click_modifiers(&response);
+                            let extend_range = can_extend && modifiers.shift;
+                            let toggle_selection = can_select && modifiers.command;
+                            if extend_range {
+                                select_unstaged_range(&entries, index, selected, anchor);
+                                chosen = Some(file.clone());
+                            } else if toggle_selection {
+                                *anchor = Some(file.path.clone());
                                 if !selected.remove(&file.path) {
                                     selected.insert(file.path.clone());
                                     chosen = Some(file.clone());
                                 }
                             } else {
                                 selected.clear();
+                                *anchor = can_select.then(|| file.path.clone());
                                 if can_select {
                                     selected.insert(file.path.clone());
                                 }
                                 chosen = Some(file.clone());
                             }
+                            if response.double_clicked()
+                                && !toggle_selection
+                                && !extend_range
+                                && self.settings.matching_tool(&file.path).is_some()
+                            {
+                                external = true;
+                            }
                             ctx.request_repaint();
                         }
-                        if response.double_clicked()
-                            && !toggle_selection
-                            && self.settings.matching_tool(&file.path).is_some()
-                        {
-                            chosen = Some(file.clone());
-                            external = true;
-                        }
                         response.context_menu(|ui| {
+                            if can_extend && ui.button("全选未暂存").clicked() {
+                                *anchor = Some(file.path.clone());
+                                select_all = true;
+                                response.request_focus();
+                                ui.close_menu();
+                            }
                             if ui.button("复制路径").clicked() {
                                 ui.ctx().copy_text(file.path.clone());
                                 ui.close_menu();
@@ -817,12 +890,21 @@ impl Desk {
                             file.path.clone()
                         };
                         if can_select {
-                            tooltip.push_str("\nCtrl+单击多选");
+                            tooltip.push_str(&format!("\n{MULTI_SELECT_MODIFIER} + 单击切换选择"));
+                        }
+                        if can_extend {
+                            tooltip.push_str(&format!(
+                                "\nShift + 单击选择范围\n{MULTI_SELECT_MODIFIER} + A 全选未暂存"
+                            ));
                         }
                         response.on_hover_text(tooltip);
                     }
                 });
         });
+        if select_all {
+            select_unstaged_rows(&entries, selected);
+            ctx.request_repaint();
+        }
         if stage_selected {
             staging = stage_selected_files(files, selected);
         }
@@ -877,6 +959,67 @@ mod tests {
             panic!("expected one stage operation");
         };
         assert_eq!(paths, ["also.txt", "from.txt", "to.txt"]);
+    }
+
+    #[test]
+    fn unstaged_range_tracks_visible_rows_and_keeps_its_anchor() {
+        let files = [
+            Change {
+                code: 'U',
+                ..change("dir/conflicted.txt", Area::Unstaged)
+            },
+            change("dir/b.txt", Area::Staged),
+            change("dir/a.txt", Area::Unstaged),
+            change("hidden.txt", Area::Unstaged),
+            change("dir/b.txt", Area::Unstaged),
+            change("dir/c.txt", Area::Unstaged),
+            change("dir/d.txt", Area::Unstaged),
+        ];
+        let rows = file_rows(&files, true, "dir/", &[]);
+        let row_for = |path: &str| {
+            rows.iter()
+                .position(|row| row.unstaged_file().is_some_and(|file| file.path == path))
+                .unwrap()
+        };
+        let mut selected = BTreeSet::from(["not in the range".into()]);
+        let mut anchor = Some("dir/c.txt".into());
+        select_unstaged_range(&rows, row_for("dir/a.txt"), &mut selected, &mut anchor);
+        assert_eq!(
+            selected,
+            BTreeSet::from(["dir/a.txt".into(), "dir/b.txt".into(), "dir/c.txt".into()])
+        );
+        select_unstaged_range(&rows, row_for("dir/d.txt"), &mut selected, &mut anchor);
+        assert_eq!(
+            selected,
+            BTreeSet::from(["dir/c.txt".into(), "dir/d.txt".into()])
+        );
+        assert_eq!(anchor.as_deref(), Some("dir/c.txt"));
+
+        anchor = Some("hidden.txt".into());
+        select_unstaged_range(&rows, row_for("dir/b.txt"), &mut selected, &mut anchor);
+        assert_eq!(selected, BTreeSet::from(["dir/b.txt".into()]));
+        assert_eq!(anchor.as_deref(), Some("dir/b.txt"));
+    }
+
+    #[test]
+    fn select_all_unstaged_uses_filtered_rows_for_batch_staging() {
+        let files = [
+            change("src/a.txt", Area::Unstaged),
+            change("src/b.txt", Area::Unstaged),
+            change("elsewhere/c.txt", Area::Unstaged),
+            change("src/staged.txt", Area::Staged),
+            Change {
+                code: 'U',
+                ..change("src/conflict.txt", Area::Unstaged)
+            },
+        ];
+        let rows = file_rows(&files, true, "src/", &[]);
+        let mut selected = BTreeSet::from(["elsewhere/c.txt".into()]);
+        select_unstaged_rows(&rows, &mut selected);
+        let Some(Operation::Stage(paths)) = stage_selected_files(&files, &selected) else {
+            panic!("expected one stage operation");
+        };
+        assert_eq!(paths, ["src/a.txt", "src/b.txt"]);
     }
 
     #[test]

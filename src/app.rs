@@ -301,6 +301,69 @@ pub(crate) enum Selection {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CommitClick {
+    Single,
+    Compare,
+    Range,
+}
+
+#[derive(Clone)]
+struct CommitAnchor {
+    commit: Box<Commit>,
+    position: (u64, usize),
+}
+
+#[derive(Default)]
+pub(crate) struct CommitRangeSelection {
+    anchor: Option<CommitAnchor>,
+    end: Option<usize>,
+}
+
+impl CommitRangeSelection {
+    fn select(
+        &mut self,
+        position: (u64, usize),
+        commit: &Commit,
+        extend: bool,
+    ) -> Option<CommitAnchor> {
+        if extend
+            && let Some(anchor) = &self.anchor
+            && anchor.position.0 == position.0
+        {
+            self.end = (anchor.position.1 != position.1).then_some(position.1);
+            return self.end.map(|_| anchor.clone());
+        }
+        self.anchor = Some(CommitAnchor {
+            commit: Box::new(commit.clone()),
+            position,
+        });
+        self.end = None;
+        None
+    }
+
+    pub(crate) fn contains(&self, generation: u64, row: usize) -> bool {
+        let (Some(anchor), Some(end)) = (&self.anchor, self.end) else {
+            return false;
+        };
+        let (snapshot, start) = anchor.position;
+        snapshot == generation && (start.min(end)..=start.max(end)).contains(&row)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StageSelection {
+    pub paths: BTreeSet<String>,
+    pub anchor: Option<String>,
+}
+
+impl StageSelection {
+    pub(crate) fn clear(&mut self) {
+        self.paths.clear();
+        self.anchor = None;
+    }
+}
+
 struct HistorySearch {
     request: u64,
     generation: u64,
@@ -367,12 +430,13 @@ pub(crate) struct Desk {
     pub repos: HashMap<PathBuf, Repository>,
     restore_active: Option<PathBuf>,
     pub selection: Selection,
+    pub commit_range: CommitRangeSelection,
     pub details: Option<Details>,
     pub details_error: Option<String>,
     pub details_busy: bool,
     pub save_icon: egui::TextureHandle,
     pub file: Option<Change>,
-    pub stage_selection: BTreeSet<String>,
+    pub stage_selection: StageSelection,
     pub comparison: Option<Compare>,
     pub diff: Option<Box<dyn ActiveDiff>>,
     pub editor: String,
@@ -508,12 +572,13 @@ impl Desk {
             repos: HashMap::new(),
             restore_active,
             selection: Selection::Worktree,
+            commit_range: CommitRangeSelection::default(),
             details: None,
             details_error: None,
             details_busy: false,
             save_icon: crate::ui::load_save_icon(ctx),
             file: None,
-            stage_selection: BTreeSet::new(),
+            stage_selection: StageSelection::default(),
             comparison: None,
             diff: None,
             editor: String::new(),
@@ -776,6 +841,7 @@ impl Desk {
             self.tell("", false);
         }
         self.selection = Selection::Worktree;
+        self.commit_range = CommitRangeSelection::default();
         self.details_busy = false;
         self.details = None;
         self.details_error = None;
@@ -841,6 +907,7 @@ impl Desk {
             self.restore_active = None;
             self.settings.active = None;
             self.selection = Selection::Worktree;
+            self.commit_range = CommitRangeSelection::default();
             self.stage_selection.clear();
             self.details = None;
             self.details_busy = false;
@@ -1343,6 +1410,7 @@ impl Desk {
             self.tasks.cancel(active, Some(ReadKind::Details));
         }
         self.selection = Selection::Worktree;
+        self.commit_range = CommitRangeSelection::default();
         self.stage_selection.clear();
         self.details_request = self.next();
         self.details_busy = false;
@@ -1351,36 +1419,48 @@ impl Desk {
         self.clear_diff();
     }
 
-    pub fn choose_commit(&mut self, ctx: &egui::Context, row: usize, item: Commit, extend: bool) {
+    pub(crate) fn choose_commit(
+        &mut self,
+        ctx: &egui::Context,
+        row: usize,
+        item: Commit,
+        click: CommitClick,
+    ) {
         let Some(root) = self.active.clone() else {
             return;
         };
         let Some(history) = &self.repos[&root].history else {
             return;
         };
-        if let Selection::Commit {
-            right, left: None, ..
-        } = &self.selection
+        let generation = history.generation;
+        let anchor = self.commit_range.select(
+            (generation, row),
+            &item,
+            matches!(click, CommitClick::Range),
+        );
+        let current = match (click, &self.selection) {
+            (CommitClick::Range, _) => anchor.map(|anchor| (anchor.commit, Some(anchor.position))),
+            (
+                CommitClick::Compare,
+                Selection::Commit {
+                    right,
+                    right_position,
+                    ..
+                },
+            ) if right.id != item.id => Some((right.clone(), *right_position)),
+            _ => None,
+        };
+        if current.is_none()
+            && let Selection::Commit {
+                right, left: None, ..
+            } = &self.selection
             && right.id == item.id
             && (self.details_busy || self.details.is_some())
         {
             return;
         }
-        let generation = history.generation;
         let loaded = history.summary.loaded;
         let cache = Arc::clone(&history.cache);
-        let current = if extend
-            && let Selection::Commit {
-                right,
-                right_position,
-                ..
-            } = &self.selection
-            && right.id != item.id
-        {
-            Some((right.clone(), *right_position))
-        } else {
-            None
-        };
         let item = Box::new(item);
         self.selection = Selection::Commit {
             right: item.clone(),
@@ -2477,6 +2557,59 @@ fn same_path(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_range_keeps_the_original_endpoint_until_the_snapshot_changes() {
+        let commit = |id: &str| Commit {
+            id: id.into(),
+            parents: Vec::new(),
+            short: id.into(),
+            author: String::new(),
+            date: String::new(),
+            author_timestamp: None,
+            subject: String::new(),
+        };
+        let mut range = CommitRangeSelection::default();
+        assert!(range.select((7, 50), &commit("anchor"), false).is_none());
+        let anchor = range.select((7, 110), &commit("older"), true).unwrap();
+        assert_eq!(anchor.position, (7, 50));
+        assert_eq!(anchor.commit.id, "anchor");
+        assert!((50..=110).all(|row| range.contains(7, row)));
+        assert!(!range.contains(7, 111));
+
+        let anchor = range.select((7, 32), &commit("newer"), true).unwrap();
+        assert_eq!(anchor.position, (7, 50));
+        assert!((32..=50).all(|row| range.contains(7, row)));
+        assert!(!range.contains(7, 51));
+        assert!(!range.contains(8, 40));
+        assert!(
+            range
+                .select((8, 40), &commit("new snapshot"), true)
+                .is_none()
+        );
+        assert!(!range.contains(7, 40));
+        assert!(!range.contains(8, 40));
+        assert_eq!(
+            range
+                .select((8, 42), &commit("next"), true)
+                .unwrap()
+                .commit
+                .id,
+            "new snapshot"
+        );
+
+        range.select((8, 44), &commit("single"), false);
+        assert!(!range.contains(8, 42));
+        assert_eq!(
+            range
+                .select((8, 40), &commit("next"), true)
+                .unwrap()
+                .position,
+            (8, 44)
+        );
+        assert!(range.select((8, 44), &commit("single"), true).is_none());
+        assert!(!range.contains(8, 44));
+    }
 
     #[test]
     fn refocus_refresh_waits_until_the_throttle_expires() {

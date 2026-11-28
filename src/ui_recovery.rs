@@ -276,7 +276,7 @@ impl Desk {
         if !crate::ui_inspector::file_filter(&self.file_query)(&&file) {
             self.file_query.clear();
         }
-        self.stage_selection.insert(file.path.clone());
+        self.stage_selection.paths.insert(file.path.clone());
         self.reveal_conflict = true;
         self.choose_file(ctx, file);
     }

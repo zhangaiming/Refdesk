@@ -1,11 +1,11 @@
-use crate::app::{Desk, Dialog, Selection};
+use crate::app::{CommitClick, Desk, Dialog, Selection};
 use crate::git::{Area, Commit, History, HistoryScope, Operation, PAGE, Reference, TrackingState};
 use crate::graph::{GraphRow, Span};
 use crate::history::{Row, SearchDirection, matches_search};
 use crate::theme;
 use crate::ui::{
-    CONTROL_HEIGHT, DETAIL_SIZE, ROW, centered_baseline, filter_field, fit_line, fit_line_job,
-    galley_baseline, heading, paint_baseline, small_button,
+    CONTROL_HEIGHT, DETAIL_SIZE, MULTI_SELECT_MODIFIER, ROW, centered_baseline, click_modifiers,
+    filter_field, fit_line, fit_line_job, galley_baseline, heading, paint_baseline, small_button,
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};
 use eframe::egui::text::{LayoutJob, TextFormat};
@@ -22,7 +22,7 @@ const HISTORY_PREFETCH_DISTANCE: f32 = 12.0 * ROW;
 enum Click {
     Worktree,
     CommitWorktree,
-    Commit(usize, Commit, bool),
+    Commit(usize, Commit, CommitClick),
     CopyId(String),
     CopyMessage(String),
     Dialog(Dialog),
@@ -159,6 +159,7 @@ impl Desk {
         let normal_write = !writing && state.normal_writes_available();
         let history = state.history.as_ref();
         let overview = state.history_info();
+        let generation = history.map(|history| history.generation);
         let summary = history.map_or_else(Default::default, |history| history.summary);
         let lanes = summary.lanes;
         let head_index = state.head_row();
@@ -314,7 +315,9 @@ impl Desk {
                     };
                     let commit = &cached.commit;
                     let graph = &cached.graph;
-                    let selected = match &self.selection {
+                    let selected = generation.is_some_and(|generation| {
+                        self.commit_range.contains(generation, index - 1)
+                    }) || match &self.selection {
                         Selection::Commit { right, left, .. } => {
                             commit.id == right.id
                                 || left.as_ref().is_some_and(|left| commit.id == left.id)
@@ -356,21 +359,25 @@ impl Desk {
                         !query.is_empty() && !matched && !selected,
                     );
                     if response.clicked() {
-                        click = Some(Click::Commit(
-                            index - 1,
-                            commit.clone(),
-                            ctx.input(|input| input.modifiers.command),
-                        ));
+                        let modifiers = click_modifiers(&response);
+                        let mode = if modifiers.shift {
+                            CommitClick::Range
+                        } else if modifiers.command {
+                            CommitClick::Compare
+                        } else {
+                            CommitClick::Single
+                        };
+                        click = Some(Click::Commit(index - 1, commit.clone(), mode));
                     }
                     response.context_menu(|ui| {
                         if ui.button("打开提交详情").clicked() {
-                            click = Some(Click::Commit(index - 1, commit.clone(), false));
+                            click = Some(Click::Commit(index - 1, commit.clone(), CommitClick::Single));
                             ui.close_menu();
                         }
                         if matches!(self.selection, Selection::Commit { .. })
                             && ui.button("与选中提交比较").clicked()
                         {
-                            click = Some(Click::Commit(index - 1, commit.clone(), true));
+                            click = Some(Click::Commit(index - 1, commit.clone(), CommitClick::Compare));
                             ui.close_menu();
                         }
                         ui.separator();
@@ -458,7 +465,10 @@ impl Desk {
                             ui.label(branch.description());
                         }
                         let hint = egui::WidgetText::from(
-                            RichText::new("Ctrl + 单击与当前提交比较").color(colors.subtle),
+                            RichText::new(format!(
+                                "{MULTI_SELECT_MODIFIER} + 单击与当前提交比较\nShift + 单击选择范围并比较两端"
+                            ))
+                            .color(colors.subtle),
                         )
                         .into_galley(
                             ui,
@@ -523,9 +533,7 @@ impl Desk {
         match click {
             Some(Click::Worktree) => self.choose_worktree(),
             Some(Click::CommitWorktree) => self.focus_worktree_commit(ctx),
-            Some(Click::Commit(row, commit, extend)) => {
-                self.choose_commit(ctx, row, commit, extend)
-            }
+            Some(Click::Commit(row, commit, mode)) => self.choose_commit(ctx, row, commit, mode),
             Some(Click::CopyId(id)) => self.copy_commit_id(ctx, id),
             Some(Click::CopyMessage(id)) => self.copy_commit_message(ctx, id),
             Some(Click::Dialog(dialog)) => self.dialog = Some(dialog),

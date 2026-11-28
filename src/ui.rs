@@ -13,12 +13,44 @@ mod macos_fonts;
 pub(crate) const ROW: f32 = 25.0;
 pub(crate) const DETAIL_SIZE: f32 = 12.0;
 pub(crate) const CONTROL_HEIGHT: f32 = 26.0;
+pub(crate) const MULTI_SELECT_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
 const TOOLBAR_HEIGHT: f32 = 40.0;
 pub(crate) const TITLE_HEIGHT: f32 = 34.0;
 const TITLE_BUTTON_HEIGHT: f32 = 24.0;
 const TITLE_BUTTON_MIN_WIDTH: f32 = 25.0;
 pub(crate) const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const SPLITTER_HEIGHT: f32 = 8.0;
+
+pub(crate) fn click_modifiers(response: &egui::Response) -> egui::Modifiers {
+    // A released modifier may already be absent from the frame's current input state.
+    let pointer = response.clicked_by(egui::PointerButton::Primary);
+    response.ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                } if pointer && Some(*pos) == response.interact_pointer_pos() => Some(*modifiers),
+                egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Space,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !pointer => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(input.modifiers)
+    })
+}
 
 pub(crate) struct WindowButtons {
     pub maximized: bool,
@@ -1180,6 +1212,42 @@ impl Desk {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn range_click_reads_shift_from_the_click_event() {
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut result = (Rect::ZERO, None);
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let response = ui.allocate_response(Vec2::new(100.0, ROW), Sense::click());
+                        result = (
+                            response.rect,
+                            response.clicked().then(|| click_modifiers(&response)),
+                        );
+                    });
+                },
+            );
+            result
+        };
+        let point = frame(Vec::new()).0.center();
+        let button = |pressed| Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::SHIFT,
+        };
+        assert_eq!(
+            frame(vec![Event::PointerMoved(point), button(true)]).1,
+            None
+        );
+        assert_eq!(frame(vec![button(false)]).1, Some(Modifiers::SHIFT));
+    }
 
     #[test]
     fn panel_splitter_uses_release_position_and_clamps_height() {
