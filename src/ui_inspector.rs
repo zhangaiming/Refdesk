@@ -1,4 +1,4 @@
-use crate::app::{Desk, Selection, StageSelection};
+use crate::app::{Desk, FileSelection, Selection};
 use crate::git::{Area, Change, Operation};
 use crate::theme;
 use crate::ui::{
@@ -118,13 +118,9 @@ enum FileRow<'a> {
 }
 
 impl<'a> FileRow<'a> {
-    fn unstaged_file(&self) -> Option<&'a Change> {
+    fn range_file(&self, area: Area) -> Option<&'a Change> {
         match self {
-            Self::File(file)
-                if file.area == Area::Unstaged && FileGroup::of(file) == FileGroup::Unstaged =>
-            {
-                Some(file)
-            }
+            Self::File(file) if file.area == area && file.code != 'U' => Some(file),
             _ => None,
         }
     }
@@ -171,45 +167,64 @@ fn file_rows<'a>(
     rows
 }
 
-fn stage_selected_files(files: &[Change], selected: &BTreeSet<String>) -> Option<Operation> {
+fn selected_index_operation(files: &[Change], selection: &FileSelection) -> Option<Operation> {
+    let area = selection.area?;
+    let operation = match area {
+        Area::Staged => Operation::Unstage,
+        Area::Unstaged => Operation::Stage,
+        Area::Commit => return None,
+    };
     let paths: BTreeSet<_> = files
         .iter()
-        .filter(|file| file.area == Area::Unstaged && selected.contains(&file.path))
+        .filter(|file| file.area == area && selection.paths.contains(&file.path))
         .flat_map(Change::index_paths)
         .cloned()
         .collect();
-    (!paths.is_empty()).then(|| Operation::Stage(paths.into_iter().collect()))
+    (!paths.is_empty()).then(|| operation(paths.into_iter().collect()))
 }
 
-fn select_unstaged_range(
-    rows: &[FileRow<'_>],
-    end: usize,
-    selected: &mut BTreeSet<String>,
-    anchor: &mut Option<String>,
-) {
-    let Some(file) = rows[end].unstaged_file() else {
+fn select_file_range(rows: &[FileRow<'_>], end: usize, area: Area, selection: &mut FileSelection) {
+    let Some(file) = rows[end].range_file(area) else {
         return;
     };
-    let start = anchor
+    selection.select_area(area);
+    let start = selection
+        .anchor
         .as_deref()
         .and_then(|path| {
             rows.iter()
-                .position(|row| row.unstaged_file().is_some_and(|file| file.path == path))
+                .position(|row| row.range_file(area).is_some_and(|file| file.path == path))
         })
         .unwrap_or_else(|| {
-            *anchor = Some(file.path.clone());
+            selection.anchor = Some(file.path.clone());
             end
         });
-    select_unstaged_rows(&rows[start.min(end)..=start.max(end)], selected);
+    select_file_rows(&rows[start.min(end)..=start.max(end)], area, selection);
 }
 
-fn select_unstaged_rows(rows: &[FileRow<'_>], selected: &mut BTreeSet<String>) {
-    selected.clear();
-    selected.extend(
-        rows.iter()
-            .filter_map(FileRow::unstaged_file)
-            .map(|file| file.path.clone()),
-    );
+fn select_file_rows(rows: &[FileRow<'_>], area: Area, selection: &mut FileSelection) {
+    selection.select_area(area);
+    selection.paths = rows
+        .iter()
+        .filter_map(|row| row.range_file(area))
+        .map(|file| file.path.clone())
+        .collect();
+}
+
+fn file_select_all_label(area: Area) -> &'static str {
+    match area {
+        Area::Staged => "全选已暂存",
+        Area::Unstaged => "全选未暂存",
+        Area::Commit => "全选文件",
+    }
+}
+
+fn index_batch_label(area: Area, count: usize) -> String {
+    match area {
+        Area::Staged => format!("取消暂存所选 ({count})"),
+        Area::Unstaged => format!("暂存所选 ({count})"),
+        Area::Commit => unreachable!("history has no index operation"),
+    }
 }
 
 fn file_name_and_directory(path: &str) -> (&str, &str) {
@@ -533,7 +548,7 @@ impl Desk {
                 .as_ref()
                 .map_or(0, |details| details.files.len())
         };
-        let can_stage = self
+        let can_update_index = self
             .active
             .as_ref()
             .is_some_and(|root| !self.operations.contains(root));
@@ -541,9 +556,8 @@ impl Desk {
         let mut external = false;
         #[cfg(windows)]
         let mut open = None;
-        let mut staging = None;
-        let mut stage_selected = false;
-        let mut select_all = false;
+        let mut index_operation = None;
+        let mut select_all = None;
         let files = if worktree {
             state.map(|state| state.changes()).unwrap_or_default()
         } else {
@@ -552,28 +566,27 @@ impl Desk {
                 .map(|details| details.files.as_slice())
                 .unwrap_or_default()
         };
-        let StageSelection {
-            paths: selected,
-            anchor,
-        } = &mut self.stage_selection;
-        if !selected.is_empty() {
+        let selection = &mut self.file_selection;
+        if let Some(area) = selection.area
+            && !selection.paths.is_empty()
+        {
             let available: BTreeSet<_> = files
                 .iter()
-                .filter(|file| file.area == Area::Unstaged && selected.contains(&file.path))
+                .filter(|file| file.area == area && selection.paths.contains(&file.path))
                 .map(|file| file.path.as_str())
                 .collect();
-            selected.retain(|path| available.contains(path.as_str()));
+            selection
+                .paths
+                .retain(|path| available.contains(path.as_str()));
         }
-        let stage_label = |count| format!("暂存所选 ({count})");
         ui.horizontal(|ui| {
             heading(ui, "文件", Some(count));
             if worktree && status_busy {
                 ui.spinner();
             }
-            if selected.len() > 1 {
-                stage_selected = ui
-                    .add_enabled(can_stage, egui::Button::new(stage_label(selected.len())))
-                    .clicked();
+            let selected_count = selection.paths.len();
+            if selected_count > 1 {
+                ui.colored_label(colors.muted, format!("已选 {selected_count} 项"));
             }
         });
         let query_changed = ui
@@ -586,9 +599,7 @@ impl Desk {
             )
             .changed();
         if query_changed {
-            selected.clear();
-            *anchor = None;
-            stage_selected = false;
+            selection.clear();
         }
         let reset_scroll = std::mem::take(&mut self.reset_file_scroll) || query_changed;
         if worktree && let Some(error) = state.and_then(|state| state.status_error.as_ref()) {
@@ -724,8 +735,8 @@ impl Desk {
                         };
                         let row_id = ui.id().with((&self.active, &file.path, file.area));
                         let response = ui.interact(rect, row_id, Sense::click());
-                        let can_select = worktree && file.area == Area::Unstaged;
-                        let can_extend = can_select && entries[index].unstaged_file().is_some();
+                        let area = file.area;
+                        let can_extend = entries[index].range_file(area).is_some();
                         if can_extend
                             && response.has_focus()
                             && ctx.memory(|memory| memory.allows_interaction(response.layer_id))
@@ -733,16 +744,12 @@ impl Desk {
                                 input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)
                             })
                         {
-                            *anchor = Some(file.path.clone());
-                            select_all = true;
+                            selection.select_area(area);
+                            selection.anchor = Some(file.path.clone());
+                            select_all = Some(area);
                         }
-                        let is_selected = if can_select {
-                            selected.contains(&file.path)
-                        } else {
-                            self.file.as_ref().is_some_and(|current| {
-                                current.path == file.path && current.area == file.area
-                            })
-                        };
+                        let is_selected =
+                            selection.area == Some(area) && selection.paths.contains(&file.path);
                         if is_selected || response.hovered() {
                             ui.painter().rect_filled(
                                 rect,
@@ -804,22 +811,19 @@ impl Desk {
                             response.request_focus();
                             let modifiers = click_modifiers(&response);
                             let extend_range = can_extend && modifiers.shift;
-                            let toggle_selection = can_select && modifiers.command;
+                            let toggle_selection = modifiers.command;
                             if extend_range {
-                                select_unstaged_range(&entries, index, selected, anchor);
+                                select_file_range(&entries, index, area, selection);
                                 chosen = Some(file.clone());
                             } else if toggle_selection {
-                                *anchor = Some(file.path.clone());
-                                if !selected.remove(&file.path) {
-                                    selected.insert(file.path.clone());
+                                selection.select_area(area);
+                                selection.anchor = Some(file.path.clone());
+                                if !selection.paths.remove(&file.path) {
+                                    selection.paths.insert(file.path.clone());
                                     chosen = Some(file.clone());
                                 }
                             } else {
-                                selected.clear();
-                                *anchor = can_select.then(|| file.path.clone());
-                                if can_select {
-                                    selected.insert(file.path.clone());
-                                }
+                                selection.select_single(file);
                                 chosen = Some(file.clone());
                             }
                             if response.double_clicked()
@@ -832,9 +836,10 @@ impl Desk {
                             ctx.request_repaint();
                         }
                         response.context_menu(|ui| {
-                            if can_extend && ui.button("全选未暂存").clicked() {
-                                *anchor = Some(file.path.clone());
-                                select_all = true;
+                            if can_extend && ui.button(file_select_all_label(area)).clicked() {
+                                selection.select_area(area);
+                                selection.anchor = Some(file.path.clone());
+                                select_all = Some(area);
                                 response.request_focus();
                                 ui.close_menu();
                             }
@@ -852,11 +857,11 @@ impl Desk {
                                 ui.close_menu();
                             }
                             if worktree && file.area != Area::Commit {
-                                let batch = can_select
-                                    && selected.len() > 1
-                                    && selected.contains(&file.path);
+                                let batch = selection.area == Some(area)
+                                    && selection.paths.len() > 1
+                                    && selection.paths.contains(&file.path);
                                 let label = if batch {
-                                    stage_label(selected.len())
+                                    index_batch_label(area, selection.paths.len())
                                 } else if file.area == Area::Staged {
                                     "取消暂存".to_owned()
                                 } else if file.code == 'U' {
@@ -865,14 +870,14 @@ impl Desk {
                                     "暂存".to_owned()
                                 };
                                 if ui
-                                    .add_enabled(can_stage, egui::Button::new(label))
+                                    .add_enabled(can_update_index, egui::Button::new(label))
                                     .clicked()
                                 {
-                                    if batch {
-                                        stage_selected = true;
+                                    index_operation = if batch {
+                                        selected_index_operation(files, selection)
                                     } else {
-                                        staging = file.index_operation();
-                                    }
+                                        file.index_operation()
+                                    };
                                     ui.close_menu();
                                 }
                             }
@@ -889,24 +894,20 @@ impl Desk {
                         } else {
                             file.path.clone()
                         };
-                        if can_select {
-                            tooltip.push_str(&format!("\n{MULTI_SELECT_MODIFIER} + 单击切换选择"));
-                        }
+                        tooltip.push_str(&format!("\n{MULTI_SELECT_MODIFIER} + 单击切换选择"));
                         if can_extend {
                             tooltip.push_str(&format!(
-                                "\nShift + 单击选择范围\n{MULTI_SELECT_MODIFIER} + A 全选未暂存"
+                                "\nShift + 单击选择范围\n{MULTI_SELECT_MODIFIER} + A {}",
+                                file_select_all_label(area)
                             ));
                         }
                         response.on_hover_text(tooltip);
                     }
                 });
         });
-        if select_all {
-            select_unstaged_rows(&entries, selected);
+        if let Some(area) = select_all {
+            select_file_rows(&entries, area, selection);
             ctx.request_repaint();
-        }
-        if stage_selected {
-            staging = stage_selected_files(files, selected);
         }
         if let Some(file) = chosen {
             let tool = external
@@ -921,7 +922,7 @@ impl Desk {
         if let Some(path) = open {
             self.open_conflict_file(&path);
         }
-        if let (Some(operation), Some(root)) = (staging, self.active.clone()) {
+        if let (Some(operation), Some(root)) = (index_operation, self.active.clone()) {
             self.operate(ctx, root, operation);
         }
     }
@@ -954,8 +955,12 @@ mod tests {
             change("other.txt", Area::Unstaged),
             change("staged.txt", Area::Staged),
         ];
-        let selected = BTreeSet::from(["to.txt".into(), "also.txt".into(), "staged.txt".into()]);
-        let Some(Operation::Stage(paths)) = stage_selected_files(&files, &selected) else {
+        let selection = FileSelection {
+            area: Some(Area::Unstaged),
+            paths: BTreeSet::from(["to.txt".into(), "also.txt".into(), "staged.txt".into()]),
+            anchor: None,
+        };
+        let Some(Operation::Stage(paths)) = selected_index_operation(&files, &selection) else {
             panic!("expected one stage operation");
         };
         assert_eq!(paths, ["also.txt", "from.txt", "to.txt"]);
@@ -976,29 +981,33 @@ mod tests {
             change("dir/d.txt", Area::Unstaged),
         ];
         let rows = file_rows(&files, true, "dir/", &[]);
+        let area = Area::Unstaged;
         let row_for = |path: &str| {
             rows.iter()
-                .position(|row| row.unstaged_file().is_some_and(|file| file.path == path))
+                .position(|row| row.range_file(area).is_some_and(|file| file.path == path))
                 .unwrap()
         };
-        let mut selected = BTreeSet::from(["not in the range".into()]);
-        let mut anchor = Some("dir/c.txt".into());
-        select_unstaged_range(&rows, row_for("dir/a.txt"), &mut selected, &mut anchor);
+        let mut selection = FileSelection {
+            area: Some(area),
+            paths: BTreeSet::from(["not in the range".into()]),
+            anchor: Some("dir/c.txt".into()),
+        };
+        select_file_range(&rows, row_for("dir/a.txt"), area, &mut selection);
         assert_eq!(
-            selected,
+            selection.paths,
             BTreeSet::from(["dir/a.txt".into(), "dir/b.txt".into(), "dir/c.txt".into()])
         );
-        select_unstaged_range(&rows, row_for("dir/d.txt"), &mut selected, &mut anchor);
+        select_file_range(&rows, row_for("dir/d.txt"), area, &mut selection);
         assert_eq!(
-            selected,
+            selection.paths,
             BTreeSet::from(["dir/c.txt".into(), "dir/d.txt".into()])
         );
-        assert_eq!(anchor.as_deref(), Some("dir/c.txt"));
+        assert_eq!(selection.anchor.as_deref(), Some("dir/c.txt"));
 
-        anchor = Some("hidden.txt".into());
-        select_unstaged_range(&rows, row_for("dir/b.txt"), &mut selected, &mut anchor);
-        assert_eq!(selected, BTreeSet::from(["dir/b.txt".into()]));
-        assert_eq!(anchor.as_deref(), Some("dir/b.txt"));
+        selection.anchor = Some("hidden.txt".into());
+        select_file_range(&rows, row_for("dir/b.txt"), area, &mut selection);
+        assert_eq!(selection.paths, BTreeSet::from(["dir/b.txt".into()]));
+        assert_eq!(selection.anchor.as_deref(), Some("dir/b.txt"));
     }
 
     #[test]
@@ -1014,12 +1023,72 @@ mod tests {
             },
         ];
         let rows = file_rows(&files, true, "src/", &[]);
-        let mut selected = BTreeSet::from(["elsewhere/c.txt".into()]);
-        select_unstaged_rows(&rows, &mut selected);
-        let Some(Operation::Stage(paths)) = stage_selected_files(&files, &selected) else {
+        let mut selection = FileSelection::default();
+        select_file_rows(&rows, Area::Unstaged, &mut selection);
+        let Some(Operation::Stage(paths)) = selected_index_operation(&files, &selection) else {
             panic!("expected one stage operation");
         };
         assert_eq!(paths, ["src/a.txt", "src/b.txt"]);
+    }
+
+    #[test]
+    fn staged_selection_ignores_the_unstaged_version_and_includes_rename_paths() {
+        let files = [
+            change("src/renamed.txt", Area::Unstaged),
+            change("src/unstaged.txt", Area::Unstaged),
+            Change {
+                code: 'R',
+                old_path: Some("old.txt".into()),
+                ..change("src/renamed.txt", Area::Staged)
+            },
+            change("src/other.txt", Area::Staged),
+            change("excluded.txt", Area::Staged),
+        ];
+        let rows = file_rows(&files, true, "src/", &[]);
+        let mut selection = FileSelection {
+            area: Some(Area::Unstaged),
+            paths: BTreeSet::from(["src/renamed.txt".into(), "src/unstaged.txt".into()]),
+            anchor: Some("src/renamed.txt".into()),
+        };
+        let end = rows
+            .iter()
+            .position(|row| {
+                row.range_file(Area::Staged)
+                    .is_some_and(|file| file.path == "src/other.txt")
+            })
+            .unwrap();
+        select_file_range(&rows, end, Area::Staged, &mut selection);
+        assert_eq!(selection.paths, BTreeSet::from(["src/other.txt".into()]));
+        assert_eq!(selection.anchor.as_deref(), Some("src/other.txt"));
+        select_file_rows(&rows, Area::Staged, &mut selection);
+        let Some(Operation::Unstage(paths)) = selected_index_operation(&files, &selection) else {
+            panic!("expected one unstage operation");
+        };
+        assert_eq!(paths, ["old.txt", "src/other.txt", "src/renamed.txt"]);
+    }
+
+    #[test]
+    fn history_selection_uses_the_filtered_order_and_has_no_index_operation() {
+        let files = [
+            change("src/a.txt", Area::Commit),
+            change("hidden.txt", Area::Commit),
+            change("src/b.txt", Area::Commit),
+            change("src/c.txt", Area::Commit),
+        ];
+        let rows = file_rows(&files, false, "src/", &[]);
+        let mut selection = FileSelection::default();
+        selection.select_single(&files[2]);
+        select_file_range(&rows, 0, Area::Commit, &mut selection);
+        assert_eq!(
+            selection.paths,
+            BTreeSet::from(["src/a.txt".into(), "src/b.txt".into()])
+        );
+        select_file_rows(&rows, Area::Commit, &mut selection);
+        assert_eq!(
+            selection.paths,
+            BTreeSet::from(["src/a.txt".into(), "src/b.txt".into(), "src/c.txt".into()])
+        );
+        assert!(selected_index_operation(&files, &selection).is_none());
     }
 
     #[test]

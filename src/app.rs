@@ -352,15 +352,29 @@ impl CommitRangeSelection {
 }
 
 #[derive(Default)]
-pub(crate) struct StageSelection {
+pub(crate) struct FileSelection {
+    pub area: Option<Area>,
     pub paths: BTreeSet<String>,
     pub anchor: Option<String>,
 }
 
-impl StageSelection {
+impl FileSelection {
     pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn select_area(&mut self, area: Area) {
+        if self.area != Some(area) {
+            self.clear();
+            self.area = Some(area);
+        }
+    }
+
+    pub(crate) fn select_single(&mut self, file: &Change) {
+        self.area = Some(file.area);
+        self.anchor = Some(file.path.clone());
         self.paths.clear();
-        self.anchor = None;
+        self.paths.insert(file.path.clone());
     }
 }
 
@@ -436,7 +450,7 @@ pub(crate) struct Desk {
     pub details_busy: bool,
     pub save_icon: egui::TextureHandle,
     pub file: Option<Change>,
-    pub stage_selection: StageSelection,
+    pub file_selection: FileSelection,
     pub comparison: Option<Compare>,
     pub diff: Option<Box<dyn ActiveDiff>>,
     pub editor: String,
@@ -578,7 +592,7 @@ impl Desk {
             details_busy: false,
             save_icon: crate::ui::load_save_icon(ctx),
             file: None,
-            stage_selection: StageSelection::default(),
+            file_selection: FileSelection::default(),
             comparison: None,
             diff: None,
             editor: String::new(),
@@ -850,7 +864,7 @@ impl Desk {
         self.search.clear();
         self.branch_query.clear();
         self.file_query.clear();
-        self.stage_selection.clear();
+        self.file_selection.clear();
         self.cancel_history_search();
         self.search_row = None;
         self.scroll_to = None;
@@ -908,7 +922,7 @@ impl Desk {
             self.settings.active = None;
             self.selection = Selection::Worktree;
             self.commit_range = CommitRangeSelection::default();
-            self.stage_selection.clear();
+            self.file_selection.clear();
             self.details = None;
             self.details_busy = false;
             self.details_request = self.next();
@@ -1411,7 +1425,7 @@ impl Desk {
         }
         self.selection = Selection::Worktree;
         self.commit_range = CommitRangeSelection::default();
-        self.stage_selection.clear();
+        self.file_selection.clear();
         self.details_request = self.next();
         self.details_busy = false;
         self.details_error = None;
@@ -1467,7 +1481,7 @@ impl Desk {
             left: current.as_ref().map(|(commit, _)| commit.clone()),
             right_position: Some((generation, row)),
         };
-        self.stage_selection.clear();
+        self.file_selection.clear();
         self.details_request = self.next();
         let request = self.details_request;
         self.details = None;
@@ -2292,6 +2306,7 @@ impl Desk {
                             self.details = Some(details);
                             self.reset_file_scroll = true;
                             if let Some(file) = first {
+                                self.file_selection.select_single(&file);
                                 self.choose_file(ctx, file);
                             }
                         }

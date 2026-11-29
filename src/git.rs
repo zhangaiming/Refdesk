@@ -1838,7 +1838,7 @@ impl Operation {
         let parent_number;
         let upstream_option;
         let push_refspec;
-        let mut stage_input = None;
+        let mut index_input = None;
         let args = match self {
             Self::Stage(paths) | Self::Unstage(paths) => {
                 ensure!(!paths.is_empty(), "没有选中的文件");
@@ -1846,28 +1846,27 @@ impl Operation {
                     safe_relative(path)?;
                     ensure!(!path.contains('\0'), "文件路径包含无效字符");
                 }
-                if matches!(self, Self::Stage(_)) && paths.len() > 1 {
-                    let mut input = tempfile::tempfile().context("无法创建暂存路径列表")?;
+                let mut args = if matches!(self, Self::Stage(_)) {
+                    vec!["add"]
+                } else if output(root, &["rev-parse", "--verify", "--quiet", "HEAD"], true)?
+                    .status
+                    .success()
+                {
+                    vec!["reset", "--quiet", "--no-refresh", "HEAD"]
+                } else {
+                    vec!["rm", "-f", "--cached", "--ignore-unmatch"]
+                };
+                if paths.len() > 1 {
+                    let mut input = tempfile::tempfile().context("无法创建索引操作的路径列表")?;
                     for path in paths {
                         input.write_all(path.as_bytes())?;
                         input.write_all(b"\0")?;
                     }
                     input.rewind()?;
-                    stage_input = Some(input);
-                }
-                let mut args = if stage_input.is_some() {
-                    vec!["add", "--pathspec-from-file=-", "--pathspec-file-nul"]
-                } else if matches!(self, Self::Stage(_)) {
-                    vec!["add", "--"]
-                } else if output(root, &["rev-parse", "--verify", "--quiet", "HEAD"], true)?
-                    .status
-                    .success()
-                {
-                    vec!["reset", "--quiet", "--no-refresh", "HEAD", "--"]
+                    index_input = Some(input);
+                    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
                 } else {
-                    vec!["rm", "-f", "--cached", "--ignore-unmatch", "--"]
-                };
-                if stage_input.is_none() {
+                    args.push("--");
                     args.extend(paths.iter().map(String::as_str));
                 }
                 args
@@ -1945,7 +1944,7 @@ impl Operation {
                 return recovery::recover(root, expected, *action, editor);
             }
         };
-        let out = if let Some(input) = stage_input {
+        let out = if let Some(input) = index_input {
             command(Some(root), false)
                 .args(args)
                 .stdin(input)
@@ -2466,7 +2465,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_stage_preserves_literal_long_lists_and_rejects_a_missing_path() -> Result<()> {
+    fn batch_index_operations_preserve_literal_long_path_lists() -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let worktree = sandbox.path();
         checked(output(worktree, &["init", "--initial-branch=main"], false)?)?;
@@ -2495,8 +2494,44 @@ mod tests {
             .split_terminator('\0')
             .map(str::to_owned)
             .collect();
-        assert_eq!(staged, paths.into_iter().collect());
+        assert_eq!(staged, paths.iter().cloned().collect());
         assert!(!staged.contains(sibling));
+
+        Operation::Stage(vec![sibling.into()]).execute(worktree)?;
+        let unstage = Operation::Unstage(paths.clone());
+        unstage.execute(worktree)?;
+        assert_eq!(
+            run(worktree, &["ls-files", "-z"])?,
+            format!("{sibling}\0").as_bytes()
+        );
+        assert_eq!(std::fs::read(worktree.join(first))?, b"content\n");
+
+        checked(output(
+            worktree,
+            &["config", "user.name", "Refdesk test"],
+            false,
+        )?)?;
+        checked(output(
+            worktree,
+            &["config", "user.email", "test@example.invalid"],
+            false,
+        )?)?;
+        Operation::Commit("baseline".into()).execute(worktree)?;
+        let head = run(worktree, &["rev-parse", "HEAD"])?;
+        std::fs::write(worktree.join(sibling), b"still staged\n")?;
+        let all_paths = paths.into_iter().chain([sibling.into()]).collect();
+        Operation::Stage(all_paths).execute(worktree)?;
+        unstage.execute(worktree)?;
+        assert_eq!(
+            run(worktree, &["ls-files", "-z"])?,
+            format!("{sibling}\0").as_bytes()
+        );
+        assert_eq!(
+            run(worktree, &["diff", "--cached", "--name-only", "-z"])?,
+            format!("{sibling}\0").as_bytes()
+        );
+        assert_eq!(run(worktree, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(std::fs::read(worktree.join(first))?, b"content\n");
         Ok(())
     }
 
