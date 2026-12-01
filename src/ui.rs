@@ -3,7 +3,7 @@ use crate::git::Operation;
 use crate::theme::{self, Theme};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Galley, Layout, Margin, Painter, Rect, RichText,
-    Sense, Stroke, UiBuilder, Vec2, emath::GuiRounding, pos2, text::LayoutJob,
+    Sense, Stroke, UiBuilder, Vec2, pos2, text::LayoutJob,
 };
 use std::path::PathBuf;
 
@@ -23,7 +23,6 @@ pub(crate) const TITLE_HEIGHT: f32 = 34.0;
 const TITLE_BUTTON_HEIGHT: f32 = 24.0;
 const TITLE_BUTTON_MIN_WIDTH: f32 = 25.0;
 pub(crate) const WINDOW_BUTTON_WIDTH: f32 = 46.0;
-const SPLITTER_HEIGHT: f32 = 8.0;
 
 pub(crate) fn click_modifiers(response: &egui::Response) -> egui::Modifiers {
     // A released modifier may already be absent from the frame's current input state.
@@ -318,7 +317,7 @@ fn toolbar_mark(ui: &mut egui::Ui) {
     }
 }
 
-fn title_button(text: &str) -> egui::Button<'_> {
+pub(crate) fn title_button(text: &str) -> egui::Button<'_> {
     compact_button(text).min_size(Vec2::new(TITLE_BUTTON_MIN_WIDTH, TITLE_BUTTON_HEIGHT))
 }
 
@@ -515,66 +514,33 @@ fn panel(fill: Color32, horizontal: i8, vertical: i8) -> Frame {
         .inner_margin(Margin::symmetric(horizontal, vertical))
 }
 
-fn panel_separator_color(ctx: &egui::Context, panel_id: egui::Id) -> Color32 {
-    let colors = theme::palette(ctx);
-    // egui's SidePanel and TopBottomPanel use this ID for their resize handle.
-    if ctx
-        .read_response(panel_id.with("__resize"))
-        .is_some_and(|handle| handle.hovered() || handle.dragged())
-    {
-        colors.splitter_hover
-    } else {
-        colors.border
-    }
-}
-
-pub(crate) fn split_panel_height(
-    ui: &egui::Ui,
-    splitter_id: egui::Id,
-    default_height: f32,
-    upper_bounds: egui::Rangef,
-    lower_min: f32,
-) -> f32 {
-    let gap = ui.spacing().item_spacing.y;
-    let maximum = (ui.available_height() - lower_min - 2.0 * gap - SPLITTER_HEIGHT)
-        .clamp(0.0, upper_bounds.max);
-    let minimum = upper_bounds.min.min(maximum);
-    // Read the interaction before laying out the list, as egui's panels do.
-    let button = egui::PointerButton::Primary;
-    if let Some(resize) = ui.ctx().read_response(splitter_id)
-        && (resize.dragged_by(button) || resize.drag_stopped_by(button))
-        && let Some(pointer) = resize.interact_pointer_pos()
-    {
-        let height = pointer.y - ui.next_widget_position().y - gap - SPLITTER_HEIGHT / 2.0;
-        ui.data_mut(|data| data.insert_temp(splitter_id, height.clamp(minimum, maximum)));
-    }
-    ui.data(|data| data.get_temp::<f32>(splitter_id))
-        .unwrap_or(default_height)
-        .clamp(minimum, maximum)
-}
-
-pub(crate) fn panel_divider(ui: &mut egui::Ui, splitter_id: egui::Id) -> egui::Response {
+pub(crate) fn heading(
+    ui: &mut egui::Ui,
+    pane: crate::layout::Pane,
+    name: &str,
+    count: Option<usize>,
+) -> egui::Response {
     let colors = theme::palette(ui.ctx());
-    let (_, divider) = ui.allocate_space(Vec2::new(ui.available_width(), SPLITTER_HEIGHT));
-    let splitter = ui
-        .interact(divider, splitter_id, Sense::drag())
-        .on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical);
-    let line = if splitter.hovered() || splitter.dragged() {
-        colors.splitter_hover
+    let size = if pane == crate::layout::Pane::Diff {
+        17.0
     } else {
-        colors.border
+        15.0
     };
-    ui.painter().hline(
-        divider.x_range(),
-        divider.center().y,
-        Stroke::new(1.0_f32, line),
-    );
-    splitter
-}
-
-pub(crate) fn heading(ui: &mut egui::Ui, name: &str, count: Option<usize>) {
-    let colors = theme::palette(ui.ctx());
-    ui.label(RichText::new(name).size(15.0).strong().color(colors.text));
+    let title = RichText::new(name).size(size).strong().color(colors.text);
+    let handle = ui
+        .add(egui::Label::new(title).selectable(false).sense(
+            if pane == crate::layout::Pane::Output {
+                Sense::click_and_drag()
+            } else {
+                Sense::drag()
+            },
+        ))
+        .on_hover_text(if pane == crate::layout::Pane::Output {
+            "拖动以移动窗格，双击以收起"
+        } else {
+            "拖动标题以移动窗格"
+        });
+    handle.dnd_set_drag_payload(pane);
     if let Some(count) = count {
         ui.label(
             RichText::new(count.to_string())
@@ -582,6 +548,79 @@ pub(crate) fn heading(ui: &mut egui::Ui, name: &str, count: Option<usize>) {
                 .small(),
         );
     }
+    handle
+}
+
+fn status_strip(
+    ui: &mut egui::Ui,
+    message: &str,
+    color: Color32,
+    is_error: bool,
+    latest: Option<crate::command_history::OutputMessage>,
+) -> bool {
+    let colors = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), ui.spacing().interact_size.y + 6.0),
+        Sense::click(),
+    );
+    let rect = rect.shrink2(egui::vec2(13.0, 0.0));
+    let painter = ui.painter();
+    painter.circle_filled(pos2(rect.left() + 2.0, rect.center().y), 2.0, color);
+    let x = rect.left() + 10.0;
+    let width = (rect.right() - x).max(0.0);
+    let status_width = if latest.is_some() {
+        width * 0.45
+    } else {
+        width
+    };
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let status_color = if is_error {
+        colors.removed.foreground
+    } else {
+        colors.muted
+    };
+    let status = fit_line(
+        painter,
+        message.lines().next().unwrap_or_default().to_owned(),
+        font.clone(),
+        status_color,
+        status_width,
+    );
+    let next_x = x + status.size().x + 14.0;
+    painter.galley(
+        pos2(x, rect.center().y - status.size().y / 2.0),
+        status,
+        status_color,
+    );
+    if let Some(output) = &latest {
+        let color = if output.failed {
+            colors.removed.foreground
+        } else {
+            colors.subtle
+        };
+        let text = fit_line(
+            painter,
+            output.text.to_string(),
+            font,
+            color,
+            rect.right() - next_x,
+        );
+        painter.galley(
+            pos2(next_x, rect.center().y - text.size().y / 2.0),
+            text,
+            color,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "输出窗格"));
+    let toggle = response.double_clicked();
+    response.on_hover_ui(|ui| {
+        ui.label(message);
+        if let Some(output) = latest {
+            ui.label(output.text.as_ref());
+        }
+        ui.weak("双击以显示或收起输出窗格");
+    });
+    toggle
 }
 
 impl eframe::App for Desk {
@@ -606,11 +645,6 @@ impl eframe::App for Desk {
         {
             self.refresh(ctx);
         }
-        let viewport = ctx.screen_rect().size();
-        let navigation_limit = (viewport.x * 0.27).clamp(221.0, 370.0);
-        let inspector_limit = (viewport.x * 0.33).clamp(240.0, 475.0);
-        let inspector_width = if viewport.x < 1080.0 { 240.0 } else { 278.0 };
-        let diff_height = (viewport.y * 0.30).clamp(165.0, 259.0);
         #[cfg(windows)]
         let caption = self.window_chrome.as_ref().map(|chrome| chrome.buttons());
         #[cfg(not(windows))]
@@ -634,113 +668,29 @@ impl eframe::App for Desk {
         let _ = title_regions;
         let status = egui::TopBottomPanel::bottom("status")
             .show_separator_line(false)
-            .frame(panel(colors.chrome, 13, 3))
+            .frame(panel(colors.chrome, 0, 0))
             .show(ctx, |ui| self.status_line(ui));
 
-        let navigation_id = egui::Id::new("navigation");
-        let diff_id = egui::Id::new("diff-view");
-        let inspector_id = egui::Id::new("commit-and-files");
-        let (navigation, diff, inspector) = egui::CentralPanel::default()
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                let content_style = ui.style().clone();
-                // egui draws its own hover and drag strokes even with separators disabled.
-                let widgets = &mut ui.visuals_mut().widgets;
-                widgets.hovered.fg_stroke = Stroke::NONE;
-                widgets.active.fg_stroke = Stroke::NONE;
-
-                let navigation = egui::SidePanel::left(navigation_id)
-                    .show_separator_line(false)
-                    .default_width(crate::timing::capture_sidebar().unwrap_or(221.0))
-                    .width_range(184.0..=navigation_limit)
-                    .frame(panel(colors.panel, 12, 10))
-                    .show_inside(ui, |ui| {
-                        ui.set_style(content_style.clone());
-                        self.navigation(ui, ctx);
-                    });
-                if self.state().is_some_and(|state| state.recovery.is_some()) {
-                    egui::TopBottomPanel::top("git-recovery")
-                        .show_separator_line(false)
-                        .exact_height(56.0)
-                        .frame(panel(colors.chrome, 13, 5))
-                        .show_inside(ui, |ui| {
-                            ui.set_style(content_style.clone());
-                            self.recovery_bar(ui, ctx);
-                        });
-                }
-                let diff = egui::TopBottomPanel::bottom(diff_id)
-                    .resizable(true)
-                    .show_separator_line(false)
-                    .default_height(diff_height)
-                    .height_range(135.0..=(viewport.y * 0.57).max(135.0))
-                    .frame(panel(colors.panel, 12, 9))
-                    .show_inside(ui, |ui| {
-                        ui.set_style(content_style.clone());
-                        ui.set_min_height(ui.available_height());
-                        self.diff_panel(ui, ctx);
-                    });
-                let inspector = egui::SidePanel::right(inspector_id)
-                    .show_separator_line(false)
-                    .default_width(inspector_width)
-                    .width_range(220.0..=inspector_limit)
-                    .frame(panel(colors.panel, 12, 10))
-                    .show_inside(ui, |ui| {
-                        ui.set_style(content_style.clone());
-                        self.inspector(ui, ctx);
-                    });
-                ui.set_style(content_style);
-                egui::CentralPanel::default()
-                    .frame(panel(colors.base, 11, 10))
-                    .show_inside(ui, |ui| self.history_panel(ui, ctx));
-                (
-                    navigation.response.rect,
-                    diff.response.rect,
-                    inspector.response.rect,
-                )
-            })
-            .inner;
-
-        let scale = ctx.pixels_per_point();
-        let pixel = 1.0 / scale;
-        let title = title.response.rect.round_to_pixels(scale);
-        let status = status.response.rect.round_to_pixels(scale);
-        let navigation = navigation.round_to_pixels(scale);
-        let diff = diff.round_to_pixels(scale);
-        let inspector = inspector.round_to_pixels(scale);
-        // A mesh keeps one-pixel rectangles sharp, including where the edges meet.
-        let mut separators = egui::Mesh::default();
-        for (rect, color) in [
-            (
-                Rect::from_min_max(
-                    pos2(title.left(), title.bottom() - pixel),
-                    title.right_bottom(),
-                ),
-                colors.border,
-            ),
-            (
-                Rect::from_min_size(status.min, Vec2::new(status.width(), pixel)),
-                colors.border,
-            ),
-            (
-                Rect::from_min_max(
-                    pos2(navigation.right() - pixel, title.bottom()),
-                    pos2(navigation.right(), status.top()),
-                ),
-                panel_separator_color(ctx, navigation_id),
-            ),
-            (
-                Rect::from_min_size(diff.min, Vec2::new(diff.width(), pixel)),
-                panel_separator_color(ctx, diff_id),
-            ),
-            (
-                Rect::from_min_max(inspector.min, pos2(inspector.left() + pixel, diff.top())),
-                panel_separator_color(ctx, inspector_id),
-            ),
-        ] {
-            separators.add_colored_rect(rect, color);
+        if self.state().is_some_and(|state| state.recovery.is_some()) {
+            egui::TopBottomPanel::top("git-recovery")
+                .frame(panel(colors.chrome, 13, 5))
+                .show(ctx, |ui| self.recovery_bar(ui, ctx));
         }
-        ctx.layer_painter(egui::LayerId::background())
-            .add(separators);
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| self.workspace(ui));
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let pixel = 1.0 / ctx.pixels_per_point();
+        for (rect, y) in [
+            (title.response.rect, title.response.rect.bottom() - pixel),
+            (status.response.rect, status.response.rect.top()),
+        ] {
+            painter.rect_filled(
+                Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), pixel)),
+                0.0,
+                colors.border,
+            );
+        }
         self.dialogs(ctx);
         self.report_frame(ctx);
         self.request_operation_followups(ctx);
@@ -815,7 +765,11 @@ impl Desk {
             self.tools_open = true;
         }
         let appearance = appearance_menu(&mut tools, &self.themes, self.active_theme);
-        let tools_bounds = diff_tools.rect.union(appearance.response.rect);
+        let layout = self.layout_menu(&mut tools);
+        let tools_bounds = diff_tools
+            .rect
+            .union(appearance.response.rect)
+            .union(layout.rect);
         let caption_area = Rect::from_min_max(pos2(caption_x, row.top()), row.max);
         let maximize =
             caption.map(|buttons| window_buttons(ui, caption_area, buttons, self.focused));
@@ -908,59 +862,48 @@ impl Desk {
         }
     }
 
-    fn status_line(&self, ui: &mut egui::Ui) {
+    fn status_line(&mut self, ui: &mut egui::Ui) {
         let colors = theme::palette(ui.ctx());
-        ui.horizontal(|ui| {
-            let busy = self
-                .state()
-                .is_some_and(|state| state.history_busy || state.status_busy)
-                || self.details_busy
-                || self.diff.as_ref().is_some_and(|diff| diff.busy())
-                || !self.operations.is_empty();
-            let color = if self.status_is_error {
-                colors.removed.foreground
-            } else if busy {
-                colors.warning
+        let busy = self
+            .state()
+            .is_some_and(|state| state.history_busy || state.status_busy)
+            || self.details_busy
+            || self.diff.as_ref().is_some_and(|diff| diff.busy())
+            || !self.operations.is_empty();
+        let color = if self.status_is_error {
+            colors.removed.foreground
+        } else if busy {
+            colors.warning
+        } else {
+            colors.accent
+        };
+        let message = if self.status_message.is_empty() {
+            if busy {
+                "读取 Git 数据…"
             } else {
-                colors.accent
-            };
-            ui.label(RichText::new("●").size(9.0).color(color));
-            let message = if self.status_message.is_empty() {
-                if busy {
-                    "读取 Git 数据…"
-                } else {
-                    "就绪"
-                }
-            } else {
-                self.status_message.lines().next().unwrap_or_default()
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(message)
-                        .color(if self.status_is_error {
-                            colors.removed.foreground
-                        } else {
-                            colors.muted
-                        })
-                        .small(),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&self.status_message);
-        });
+                "就绪"
+            }
+        } else {
+            &self.status_message
+        };
+        let toggle = status_strip(
+            ui,
+            message,
+            color,
+            self.status_is_error,
+            crate::command_history::latest_output(),
+        );
+        if toggle {
+            self.toggle_output();
+        }
     }
 
-    fn navigation(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(crate) fn repositories_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let colors = theme::palette(ctx);
         const REPO_ROW_HEIGHT: f32 = 23.0;
         const ACTIVE_REPO_ROW_HEIGHT: f32 = 35.0;
         const REPO_ROW_GAP: f32 = 2.0;
         const REPO_GROUP_GAP: f32 = 6.0;
-        const MIN_REPO_HEIGHT: f32 = 123.5;
-        const MAX_REPO_HEIGHT: f32 = 359.0;
-        const MIN_REPO_ROWS: usize = 4;
-        const MAX_DEFAULT_REPO_ROWS: usize = 6;
-        const MIN_BRANCH_HEIGHT: f32 = 180.0;
         const REPO_INSET: f32 = 8.0;
         const REPO_INDENT: f32 = 14.0;
         const REPO_ICON_SIZE: f32 = 16.0;
@@ -983,27 +926,13 @@ impl Desk {
                 0.0
             }
         };
-        let fit_rows = ((ui.available_height() * 0.40 - REPO_ROW_HEIGHT / 2.0)
-            / (REPO_ROW_HEIGHT + REPO_GROUP_GAP)) as usize;
-        let full_rows = fit_rows.clamp(MIN_REPO_ROWS, MAX_DEFAULT_REPO_ROWS);
-        let default_height = repositories
-            .iter()
-            .take(full_rows + 1)
-            .enumerate()
-            .map(|(index, row)| {
-                let spacing = if index == 0 { 0.0 } else { REPO_ROW_GAP };
-                let height = row_height(self.active.as_ref() == Some(&row.path));
-                let visible = if index == full_rows {
-                    height / 2.0
-                } else {
-                    height
-                };
-                spacing + group_spacing(index, row.depth) + visible
-            })
-            .sum::<f32>()
-            .max(MIN_REPO_HEIGHT);
         ui.horizontal(|ui| {
-            heading(ui, "仓库", Some(repositories.len()));
+            heading(
+                ui,
+                crate::layout::Pane::Repositories,
+                "仓库",
+                Some(repositories.len()),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button("···", |ui| {
                     if ui
@@ -1035,17 +964,8 @@ impl Desk {
         let splitter_id = ui.id().with("repository-splitter");
         let reveal_id = splitter_id.with("reveal-repository");
         let reveal = ui.data_mut(|data| data.remove_temp::<PathBuf>(reveal_id));
-        let repo_h = split_panel_height(
-            ui,
-            splitter_id,
-            default_height,
-            (MIN_REPO_HEIGHT..=MAX_REPO_HEIGHT).into(),
-            MIN_BRANCH_HEIGHT,
-        );
         egui::ScrollArea::vertical()
             .id_salt("repositories")
-            .max_height(repo_h)
-            .min_scrolled_height(repo_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = REPO_ROW_GAP;
@@ -1203,8 +1123,6 @@ impl Desk {
         if let Some(path) = forget {
             self.dialog = Some(Dialog::Forget(path));
         }
-        panel_divider(ui, splitter_id);
-        self.branches(ui, ctx);
     }
 }
 
@@ -1212,6 +1130,52 @@ impl Desk {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn status_strip_toggles_on_double_click_across_its_width() {
+        let themes = Theme::load(tempfile::tempdir().unwrap().path());
+        for theme in themes {
+            for x in [15.0, 240.0, 475.0] {
+                let ctx = egui::Context::default();
+                theme.apply(&ctx);
+                let at = pos2(x, 20.0);
+                let frame = |time, events| {
+                    let mut toggled = false;
+                    let _ = ctx.run(
+                        RawInput {
+                            time: Some(time),
+                            events,
+                            screen_rect: Some(Rect::from_min_size(
+                                pos2(0.0, 0.0),
+                                Vec2::new(500.0, 100.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                toggled = status_strip(ui, "就绪", Color32::WHITE, false, None);
+                            });
+                        },
+                    );
+                    toggled
+                };
+                let click = || {
+                    vec![true, false]
+                        .into_iter()
+                        .map(|pressed| Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        })
+                        .collect()
+                };
+                frame(0.0, vec![Event::PointerMoved(at)]);
+                assert!(!frame(0.1, click()));
+                assert!(frame(0.2, click()));
+            }
+        }
+    }
 
     #[test]
     fn range_click_reads_shift_from_the_click_event() {
@@ -1247,81 +1211,5 @@ mod tests {
             None
         );
         assert_eq!(frame(vec![button(false)]).1, Some(Modifiers::SHIFT));
-    }
-
-    #[test]
-    fn panel_splitter_uses_release_position_and_clamps_height() {
-        check_splitter_bounds(179.5, 123.5, 359.0, 180.0);
-        check_splitter_bounds(215.0, 144.0, 320.0, 132.0);
-    }
-
-    fn check_splitter_bounds(default_height: f32, min: f32, max: f32, lower_min: f32) {
-        let ctx = egui::Context::default();
-        let splitter = egui::Id::new("panel-divider-test");
-        let frame = |events, screen_height| {
-            let mut result = (0.0, Rect::ZERO, 0.0);
-            let _ = ctx.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(
-                        pos2(0.0, 0.0),
-                        Vec2::new(500.0, screen_height),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let height = split_panel_height(
-                            ui,
-                            splitter,
-                            default_height,
-                            (min..=max).into(),
-                            lower_min,
-                        );
-                        ui.allocate_space(Vec2::new(ui.available_width(), height));
-                        let divider = panel_divider(ui, splitter).rect;
-                        result = (height, divider, ui.available_height());
-                    });
-                },
-            );
-            result
-        };
-        let mouse_button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        let (initial_height, divider, _) = frame(vec![], 800.0);
-        assert_eq!(initial_height, default_height);
-
-        let start = divider.center();
-        frame(
-            vec![Event::PointerMoved(start), mouse_button(start, true)],
-            800.0,
-        );
-        let end = pos2(start.x, 650.0);
-        let (height, _, _) = frame(
-            vec![Event::PointerMoved(end), mouse_button(end, false)],
-            800.0,
-        );
-        assert_eq!(height, max);
-        let (height, _, remaining) = frame(vec![], 440.0);
-        assert!(height < max);
-        assert_eq!(remaining, lower_min);
-
-        let (height, divider, _) = frame(vec![], 800.0);
-        assert_eq!(height, max);
-        let start = divider.center();
-        frame(
-            vec![Event::PointerMoved(start), mouse_button(start, true)],
-            800.0,
-        );
-        let end = pos2(start.x, 60.0);
-        let (height, _, _) = frame(
-            vec![Event::PointerMoved(end), mouse_button(end, false)],
-            800.0,
-        );
-        assert_eq!(height, min);
     }
 }

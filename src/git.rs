@@ -446,10 +446,10 @@ pub(crate) fn fixture_command(root: &Path) -> Command {
 }
 
 fn output(root: &Path, args: &[&str], read_only: bool) -> Result<Output> {
-    command(Some(root), read_only)
-        .args(args)
-        .output()
-        .with_context(|| format!("无法执行 Git（{}）", root.display()))
+    let mut record = crate::command_history::Record::start(root, args, read_only);
+    let result = command(Some(root), read_only).args(args).output();
+    record.observe(&result);
+    result.with_context(|| format!("无法执行 Git（{}）", root.display()))
 }
 
 #[derive(Debug)]
@@ -705,18 +705,22 @@ pub fn history_snapshot(root: &Path, scope: &HistoryScope) -> Result<(History, H
         .as_deref()
         .map_or("Detached HEAD", short_ref)
         .to_owned();
-    let ref_bytes = checked(command(Some(root), true)
+    let args = [
+        "for-each-ref",
+        "--sort=refname",
+        "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(upstream)%00%(upstream:track,nobracket)%00%(symref)",
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ];
+    let mut record = crate::command_history::Record::start(root, &args, true);
+    let refs_result = command(Some(root), true)
         .env("LC_ALL", "C")
-        .args([
-            "for-each-ref",
-            "--sort=refname",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(upstream)%00%(upstream:track,nobracket)%00%(symref)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ])
-        .output()
-        .with_context(|| format!("无法读取 Git 引用（{}）", root.display()))?)?;
+        .args(args)
+        .output();
+    record.observe(&refs_result);
+    let ref_bytes =
+        checked(refs_result.with_context(|| format!("无法读取 Git 引用（{}）", root.display()))?)?;
     let refs = ref_bytes
         .split(|ch| *ch == b'\n')
         .filter_map(parse_reference)
@@ -781,25 +785,29 @@ impl HistoryStart {
         }
         let stderr = tempfile::tempfile()?;
         let skip = format!("--skip={skip}");
+        let args = [
+            "log",
+            "--date-order",
+            "--date=short",
+            "-z",
+            "--format=%H%x00%P%x00%h%x00%an%x00%ad%x00%at%x00%s",
+            &skip,
+            "--stdin",
+            "--",
+        ];
+        let mut record = crate::command_history::Record::start(&self.root, &args, true);
         let mut child = command(Some(&self.root), true)
-            .args([
-                "log",
-                "--date-order",
-                "--date=short",
-                "-z",
-                "--format=%H%x00%P%x00%h%x00%an%x00%ad%x00%at%x00%s",
-                &skip,
-                "--stdin",
-                "--",
-            ])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr.try_clone()?)
             .spawn()
+            .inspect_err(|e| record.finish(true, e.to_string()))
             .context("无法启动 Git 历史读取")?;
         let input = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         let reader = LogReader {
+            record,
             child,
             stdout,
             stderr,
@@ -816,6 +824,7 @@ impl HistoryStart {
 }
 
 pub struct LogReader {
+    record: crate::command_history::Record,
     child: Child,
     stdout: BufReader<ChildStdout>,
     stderr: std::fs::File,
@@ -826,14 +835,18 @@ impl LogReader {
         let mut bytes = Vec::new();
         for field in 0..7 {
             if self.stdout.read_until(0, &mut bytes)? == 0 || bytes.last() != Some(&0) {
-                if !self.child.wait()?.success() {
+                let status = self.child.wait()?;
+                if !status.success() {
                     self.stderr.rewind()?;
                     let mut message = Vec::new();
                     (&mut self.stderr)
                         .take(16 * 1024)
                         .read_to_end(&mut message)?;
+                    self.record
+                        .finish(true, format!("{status} {}", string(&message)));
                     bail!("无法读取 Git 历史：{}", string(&message).trim());
                 }
+                self.record.finish(false, status.to_string());
                 ensure!(field == 0 && bytes.is_empty(), "Git 历史记录不完整");
                 return Ok(None);
             }
@@ -1234,24 +1247,29 @@ pub(crate) fn diff_snapshot_cancellable(
         ensure!(!cancel.requested(), "读取已取消");
         #[cfg(windows)]
         {
-            let mut child = command(Some(root), true)
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            match crate::window_job::assign(&child, Default::default()) {
-                Ok(job) => crate::window_job::cancel_with(job, cancel.signal(), || {
-                    Ok(child.wait_with_output()?)
-                }),
-                Err(error) => {
-                    if child.try_wait()?.is_some() {
-                        return Ok(child.wait_with_output()?);
+            let mut record = crate::command_history::Record::start(root, args, true);
+            let result: Result<Output> = (|| {
+                let mut child = command(Some(root), true)
+                    .args(args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                match crate::window_job::assign(&child, Default::default()) {
+                    Ok(job) => crate::window_job::cancel_with(job, cancel.signal(), || {
+                        Ok(child.wait_with_output()?)
+                    }),
+                    Err(error) => {
+                        if child.try_wait()?.is_some() {
+                            return Ok(child.wait_with_output()?);
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        Err(error.into())
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    Err(error.into())
                 }
-            }
+            })();
+            record.observe(&result);
+            result
         }
         #[cfg(not(windows))]
         output(root, args, true)
@@ -1391,6 +1409,8 @@ pub(crate) fn download_lfs_object(
     let hooks = tempfile::tempdir().context(FAILED)?;
     let mut hooks_config = OsString::from("core.hooksPath=");
     hooks_config.push(hooks.path());
+    let mut record =
+        crate::command_history::Record::start(root, &["lfs", "smudge", "--", path], true);
     let mut child = command(Some(root), true)
         .arg("-c")
         .arg(hooks_config)
@@ -1402,6 +1422,7 @@ pub(crate) fn download_lfs_object(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+        .inspect_err(|e| record.finish(true, e.to_string()))
         .context(FAILED)?;
     let started = Instant::now();
     let result = (|| {
@@ -1426,6 +1447,10 @@ pub(crate) fn download_lfs_object(
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    match &result {
+        Ok(()) => record.finish(false, "退出码 0".into()),
+        Err(e) => record.finish(true, e.to_string()),
     }
     result
 }
@@ -1455,6 +1480,10 @@ pub enum Operation {
     DiscardUnstaged,
     Commit(String),
     Switch(String),
+    CheckoutRemote {
+        branch: String,
+        remote: String,
+    },
     Branch(String),
     CheckoutCommit(String),
     MergeCommit(String),
@@ -1654,6 +1683,7 @@ impl Operation {
             self,
             Self::Commit(_)
                 | Self::Switch(_)
+                | Self::CheckoutRemote { .. }
                 | Self::Branch(_)
                 | Self::CheckoutCommit(_)
                 | Self::MergeCommit(_)
@@ -1737,7 +1767,11 @@ impl Operation {
                 Some(TargetedRead::Head(HeadUpdate::LocateCommit)),
                 RefreshScope::BOTH,
             ),
-            Self::Switch(_) | Self::Branch(_) | Self::CheckoutCommit(_) | Self::Recover { .. } => (
+            Self::CheckoutRemote { .. }
+            | Self::Switch(_)
+            | Self::Branch(_)
+            | Self::CheckoutCommit(_)
+            | Self::Recover { .. } => (
                 ImmediateChange::None,
                 Some(TargetedRead::Head(HeadUpdate::SwitchBranch)),
                 RefreshScope::BOTH,
@@ -1790,6 +1824,7 @@ impl Operation {
             Self::DiscardUnstaged => "discard_unstaged",
             Self::Commit(_) => "commit",
             Self::Switch(_) => "switch",
+            Self::CheckoutRemote { .. } => "checkout_remote",
             Self::Branch(_) | Self::BranchAt { .. } => "branch_create",
             Self::CheckoutCommit(_) => "checkout_commit",
             Self::MergeCommit(_) => "merge_commit",
@@ -1889,6 +1924,11 @@ impl Operation {
             Self::Switch(branch) => {
                 validate_branch(root, branch)?;
                 vec!["switch", "--", branch]
+            }
+            Self::CheckoutRemote { branch, remote } => {
+                ensure!(remote.starts_with("refs/remotes/"), "请选择远程分支");
+                validate_branch(root, branch)?;
+                vec!["switch", "--track", "-c", branch, "--", remote]
             }
             Self::Branch(branch) => {
                 validate_branch(root, branch)?;
@@ -2984,6 +3024,36 @@ mod tests {
         git(&["commit", "--allow-empty", "-m", "base"])?;
         git(&["push", "origin", "main"])?;
         Ok(root)
+    }
+
+    #[test]
+    fn checkout_remote_creates_nested_tracking_branch_without_overwriting() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = tracking_fixture(sandbox.path())?;
+        let git = |args: &[&str]| checked(output(&root, args, false)?);
+        git(&["push", "origin", "main:refs/heads/topic/远程"])?;
+        git(&["commit", "--allow-empty", "-m", "local change"])?;
+        let remote = "refs/remotes/origin/topic/远程";
+        let checkout = |name: &str| {
+            Operation::CheckoutRemote {
+                branch: name.into(),
+                remote: remote.into(),
+            }
+            .execute(&root)
+        };
+        assert!(checkout("main").is_err());
+        assert_eq!(git(&["symbolic-ref", "HEAD"])?, b"refs/heads/main\n");
+        checkout("topic/远程")?;
+        assert_eq!(git(&["rev-parse", "HEAD"])?, git(&["rev-parse", remote])?);
+        assert_eq!(
+            symbolic_head(&root)?.as_deref(),
+            Some("refs/heads/topic/远程")
+        );
+        assert_eq!(
+            branch_upstream(&root, "refs/heads/topic/远程")?.as_deref(),
+            Some(remote)
+        );
+        Ok(())
     }
 
     #[test]

@@ -405,7 +405,11 @@ pub(crate) enum Dialog {
         question: String,
     },
     Tracking(TrackingDialog),
-    NewBranch(String),
+    NewBranch {
+        root: PathBuf,
+        name: String,
+        remote: Option<String>,
+    },
     NewCommitReference {
         root: PathBuf,
         commit: Box<Commit>,
@@ -438,6 +442,7 @@ pub(crate) struct Desk {
     #[cfg(windows)]
     pub window_chrome: Option<crate::window_chrome::WindowChrome>,
     pub settings: Settings,
+    pub(crate) hidden_output_layout: Option<crate::layout::Node>,
     pub themes: Vec<Theme>,
     pub active_theme: usize,
     pub active: Option<PathBuf>,
@@ -580,6 +585,7 @@ impl Desk {
             #[cfg(windows)]
             window_chrome: crate::window_chrome::WindowChrome::install(creation, theme),
             settings,
+            hidden_output_layout: None,
             themes,
             active_theme,
             active: None,

@@ -86,13 +86,29 @@ fn build_groups<'a>(
     groups
 }
 
+fn remote_checkout_name<'a>(reference: &'a Reference, refs: &[Reference]) -> Option<&'a str> {
+    let (_, branch) = reference
+        .name
+        .strip_prefix("refs/remotes/")?
+        .split_once('/')?;
+    let tracked = refs.iter().any(|r| {
+        r.name.starts_with("refs/heads/")
+            && r.upstream
+                .as_ref()
+                .is_some_and(|u| u.name == reference.name)
+    });
+    (!reference.symbolic && !tracked).then_some(branch)
+}
+
 enum BranchAction {
+    CheckoutRemote { branch: String, remote: String },
     Filter(HistoryScope),
     Switch(String),
     SetUpstream(String),
 }
 
 struct BranchView<'a> {
+    refs: &'a [Reference],
     can_switch: bool,
     selection: &'a BTreeSet<String>,
     current: &'a str,
@@ -237,6 +253,17 @@ impl BranchView<'_> {
                 response.context_menu(|ui| {
                     if ui.button("只选择此引用").clicked() {
                         self.only(reference);
+                        ui.close_menu();
+                    }
+                    if let Some(branch) = remote_checkout_name(reference, self.refs)
+                        && ui
+                            .add_enabled(self.can_switch, egui::Button::new("检出为本地跟踪分支…"))
+                            .clicked()
+                    {
+                        self.action = Some(BranchAction::CheckoutRemote {
+                            branch: branch.to_owned(),
+                            remote: reference.name.clone(),
+                        });
                         ui.close_menu();
                     }
                     if local
@@ -439,7 +466,7 @@ impl Desk {
         let mut new = false;
         let mut action = None;
         ui.horizontal(|ui| {
-            heading(ui, "分支", count);
+            heading(ui, crate::layout::Pane::Branches, "分支", count);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 new = ui
                     .add_enabled(count.is_some() && can_switch, compact_button("＋"))
@@ -468,6 +495,7 @@ impl Desk {
             let selection = state.filter.checks();
             let groups = build_groups(&history.refs, &history.branch, &needle, &selection);
             let mut view = BranchView {
+                refs: &history.refs,
                 can_switch,
                 selection: &selection,
                 current: &history.branch,
@@ -528,6 +556,15 @@ impl Desk {
                     });
                 }
             }
+            Some(BranchAction::CheckoutRemote { branch, remote }) => {
+                if let Some(root) = self.active.clone() {
+                    self.dialog = Some(Dialog::NewBranch {
+                        root,
+                        name: branch,
+                        remote: Some(remote),
+                    });
+                }
+            }
             Some(BranchAction::SetUpstream(branch)) => {
                 if let Some(root) = self.active.clone() {
                     self.choose_tracking_branch(ctx, root, Some(branch));
@@ -535,8 +572,12 @@ impl Desk {
             }
             None => {}
         }
-        if new {
-            self.dialog = Some(Dialog::NewBranch(String::new()));
+        if new && let Some(root) = self.active.clone() {
+            self.dialog = Some(Dialog::NewBranch {
+                root,
+                name: String::new(),
+                remote: None,
+            });
         }
     }
 }
@@ -562,6 +603,27 @@ mod tests {
             symbolic: false,
         })
         .to_vec()
+    }
+
+    #[test]
+    fn remote_checkout_checks_all_local_upstreams_by_full_reference() {
+        let mut refs = references();
+        assert_eq!(
+            remote_checkout_name(&refs[3], &refs),
+            Some("feature/client/ui")
+        );
+        refs[0].upstream = Some(crate::git::Upstream {
+            name: refs[3].name.clone(),
+            state: TrackingState::Unknown,
+        });
+        assert_eq!(remote_checkout_name(&refs[3], &refs), None);
+        assert_eq!(
+            remote_checkout_name(&refs[5], &refs),
+            Some("feature/client/ui")
+        );
+        refs[5].symbolic = true;
+        assert_eq!(remote_checkout_name(&refs[5], &refs), None);
+        assert_eq!(remote_checkout_name(&refs[6], &refs), None);
     }
 
     #[test]

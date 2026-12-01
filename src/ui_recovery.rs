@@ -277,6 +277,7 @@ impl Desk {
             self.file_query.clear();
         }
         self.file_selection.select_single(&file);
+        self.reveal_pane(crate::layout::Pane::Files);
         self.reveal_conflict = true;
         self.choose_file(ctx, file);
     }

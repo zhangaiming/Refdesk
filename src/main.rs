@@ -5,11 +5,13 @@
 
 mod app;
 mod builtin_diff;
+mod command_history;
 mod diff;
 mod git;
 mod graph;
 mod history;
 mod image_diff;
+mod layout;
 mod logging;
 mod settings;
 mod syntax;
@@ -23,6 +25,7 @@ mod ui_diff;
 mod ui_history;
 mod ui_image;
 mod ui_inspector;
+mod ui_layout;
 mod ui_recovery;
 mod ui_text;
 mod ui_workbook;

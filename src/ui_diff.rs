@@ -17,7 +17,7 @@ impl Desk {
         #[cfg(windows)]
         let mut open = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("差异").size(17.0).strong().color(colors.text));
+            crate::ui::heading(ui, crate::layout::Pane::Diff, "差异", None);
             if let Some(path) = path {
                 ui.add(
                     egui::Label::new(RichText::new(path).size(12.0).color(colors.muted)).truncate(),
@@ -56,7 +56,7 @@ impl Desk {
         let (Some(pair), Some(session)) = (&self.comparison, &mut self.diff) else {
             ui.add_space(8.0);
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("从右侧文件列表选择一项来比较").color(colors.muted));
+                ui.label(RichText::new("从文件列表选择一项来比较").color(colors.muted));
             });
             return;
         };

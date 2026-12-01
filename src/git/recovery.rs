@@ -372,7 +372,14 @@ pub(super) fn recover(
     let edits_message = expected.kind == RecoveryKind::Rebase && action != RecoveryAction::Abort;
     let git_error = || format!("无法执行 Git（{}）", root.display());
     let out = if let Some(editor) = editor.filter(|_| edits_message) {
-        let (out, abort) = editor::run(&mut command, &dir.path, editor).with_context(git_error)?;
+        let mut record =
+            crate::command_history::Record::start(root, &[subcommand, action.flag()], false);
+        let result = editor::run(&mut command, &dir.path, editor);
+        match &result {
+            Ok((out, _)) => record.output(out),
+            Err(e) => record.finish(true, e.to_string()),
+        }
+        let (out, abort) = result.with_context(git_error)?;
         if abort {
             let snapshot = status(root)?;
             let current = recovery_state(root, &dir, snapshot.head.as_deref())?;
@@ -395,10 +402,11 @@ pub(super) fn recover(
             !edits_message || !expected.needs_message_editor,
             "当前变基需要提交说明编辑器"
         );
-        command
-            .env("GIT_EDITOR", "true")
-            .output()
-            .with_context(git_error)?
+        let mut record =
+            crate::command_history::Record::start(root, &[subcommand, action.flag()], false);
+        let result = command.env("GIT_EDITOR", "true").output();
+        record.observe(&result);
+        result.with_context(git_error)?
     };
     let stderr = trim(&out.stderr);
     let stdout = trim(&checked(out)?);

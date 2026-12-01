@@ -245,7 +245,10 @@ impl Desk {
         let colors = theme::palette(ctx);
         if let Some(mut dialog) = self.dialog.take() {
             let title = match &dialog {
-                Dialog::NewBranch(_) => "新建分支",
+                Dialog::NewBranch {
+                    remote: Some(_), ..
+                } => "检出远程分支",
+                Dialog::NewBranch { .. } => "新建分支",
                 Dialog::NewCommitReference { tag: true, .. } => "创建标签",
                 Dialog::NewCommitReference { .. } => "创建分支",
                 Dialog::CherryPickMerge { .. } => "摘取提交",
@@ -270,7 +273,13 @@ impl Desk {
                 let closed = dialog_title(ui, title, self.focused);
                 let finished = dialog_body()
                     .show(ui, |ui| match &mut dialog {
-                        Dialog::NewBranch(name) => {
+                        Dialog::NewBranch { root, name, remote } => {
+                            if let Some(reference) = remote.as_deref() {
+                                ui.label(format!(
+                                    "跟踪远程分支  {}",
+                                    reference.trim_start_matches("refs/remotes/")
+                                ));
+                            }
                             let label = ui.label("分支名称");
                             let input = ui
                                 .add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
@@ -278,8 +287,8 @@ impl Desk {
                             if opening {
                                 input.request_focus();
                             }
-                            let root = self.active.clone();
-                            let enabled = !name.trim().is_empty() && root.is_some();
+                            let enabled =
+                                !name.trim().is_empty() && !self.operations.contains(root);
                             confirmation_buttons(
                                 ui,
                                 "创建并切换",
@@ -287,13 +296,15 @@ impl Desk {
                                 false,
                                 false,
                                 || {
-                                    if let Some(root) = root {
-                                        self.operate(
-                                            ctx,
-                                            root,
-                                            Operation::Branch(name.trim().to_owned()),
-                                        );
-                                    }
+                                    let branch = name.trim().to_owned();
+                                    let operation = match remote {
+                                        Some(remote) => Operation::CheckoutRemote {
+                                            branch,
+                                            remote: remote.clone(),
+                                        },
+                                        None => Operation::Branch(branch),
+                                    };
+                                    self.operate(ctx, root.clone(), operation);
                                 },
                             )
                         }

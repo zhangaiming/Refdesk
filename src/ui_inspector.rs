@@ -3,14 +3,11 @@ use crate::git::{Area, Change, Operation};
 use crate::theme;
 use crate::ui::{
     MULTI_SELECT_MODIFIER, ROW, centered_baseline, click_modifiers, filter_field, fit_line,
-    heading, paint_baseline, panel_divider, save_icon_button, split_panel_height,
+    heading, paint_baseline, save_icon_button,
 };
 use eframe::egui::{self, Align, FontId, Layout, Rect, RichText, Sense, UiBuilder, Vec2};
 use std::collections::{BTreeSet, HashMap};
 
-const COMMIT_PANEL_MIN_HEIGHT: f32 = 144.0;
-const COMMIT_PANEL_MAX_HEIGHT: f32 = 320.0;
-const FILES_PANEL_MIN_HEIGHT: f32 = 132.0;
 const FILE_NAME_INSET: f32 = 24.0;
 const FILE_RIGHT_INSET: f32 = 7.0;
 const FILE_COLUMN_GAP: f32 = 8.0;
@@ -315,6 +312,7 @@ impl Desk {
         if !matches!(self.selection, Selection::Worktree) {
             self.choose_worktree();
         }
+        self.reveal_pane(crate::layout::Pane::Commit);
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(COMMIT_MESSAGE_ID)));
     }
 
@@ -342,16 +340,7 @@ impl Desk {
                 .filter(|file| file.area == Area::Staged)
                 .count()
         });
-        let splitter_id = ui.id().with("commit-files-splitter");
-        let default_height = (ui.available_height() * 0.43).min(215.0);
-        let height = split_panel_height(
-            ui,
-            splitter_id,
-            default_height,
-            (COMMIT_PANEL_MIN_HEIGHT..=COMMIT_PANEL_MAX_HEIGHT).into(),
-            FILES_PANEL_MIN_HEIGHT,
-        );
-        let (_, section) = ui.allocate_space(Vec2::new(ui.available_width(), height));
+        let section = ui.available_rect_before_wrap();
         let mut commit = false;
         let mut edit_response = None;
         {
@@ -366,6 +355,7 @@ impl Desk {
             ui.horizontal(|ui| {
                 heading(
                     ui,
+                    crate::layout::Pane::Commit,
                     if rebase_editing {
                         "编辑变基提交说明"
                     } else if !worktree {
@@ -529,12 +519,10 @@ impl Desk {
         if commit && let Some(root) = active {
             self.operate(ctx, root, Operation::Commit(self.editor.trim().to_owned()));
         }
-        panel_divider(ui, splitter_id);
-        self.files(ui, ctx);
         paint_copy_sha_toast(ctx, toast_id);
     }
 
-    fn files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(crate) fn files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let reveal_conflict = std::mem::take(&mut self.reveal_conflict);
         let colors = theme::palette(ctx);
         let worktree = matches!(self.selection, Selection::Worktree);
@@ -580,7 +568,7 @@ impl Desk {
                 .retain(|path| available.contains(path.as_str()));
         }
         ui.horizontal(|ui| {
-            heading(ui, "文件", Some(count));
+            heading(ui, crate::layout::Pane::Files, "文件", Some(count));
             if worktree && status_busy {
                 ui.spinner();
             }

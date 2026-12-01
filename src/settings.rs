@@ -65,6 +65,7 @@ impl Tool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub layout: crate::layout::WorkspaceLayout,
     pub repositories: Vec<PathBuf>,
     pub active: Option<PathBuf>,
     pub tools: Vec<Tool>,
@@ -77,6 +78,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            layout: Default::default(),
             repositories: Vec::new(),
             active: None,
             tools: Vec::new(),
@@ -111,7 +113,12 @@ impl Settings {
             }
             result => result.with_context(|| format!("无法读取 {}", path.display()))?,
         };
-        serde_json::from_slice(&bytes).with_context(|| format!("配置格式有误：{}", path.display()))
+        let mut settings: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("配置格式有误：{}", path.display()))?;
+        if settings.layout.validate().is_err() {
+            settings.layout = Default::default();
+        }
+        Ok(settings)
     }
 
     pub fn save(&self) -> Result<()> {
