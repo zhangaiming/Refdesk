@@ -1500,7 +1500,9 @@ pub enum Operation {
         commit: String,
     },
     Fetch,
-    Pull,
+    Pull {
+        autostash: bool,
+    },
     Push,
     SetUpstream {
         branch: String,
@@ -1688,7 +1690,7 @@ impl Operation {
                 | Self::CheckoutCommit(_)
                 | Self::MergeCommit(_)
                 | Self::CherryPick { .. }
-                | Self::Pull
+                | Self::Pull { .. }
                 | Self::Push
                 | Self::SetUpstream { .. }
                 | Self::PushNewUpstream { .. }
@@ -1776,7 +1778,7 @@ impl Operation {
                 Some(TargetedRead::Head(HeadUpdate::SwitchBranch)),
                 RefreshScope::BOTH,
             ),
-            Self::MergeCommit(_) | Self::Pull => (
+            Self::MergeCommit(_) | Self::Pull { .. } => (
                 ImmediateChange::None,
                 Some(TargetedRead::Head(HeadUpdate::IfMoved(None))),
                 RefreshScope::BOTH,
@@ -1791,7 +1793,7 @@ impl Operation {
     }
 
     pub(crate) fn refresh_after_failure(&self) -> RefreshScope {
-        if matches!(self, Self::Recover { .. }) {
+        if matches!(self, Self::Recover { .. } | Self::Pull { .. }) {
             RefreshScope::BOTH
         } else if self.requires_idle_worktree() {
             RefreshScope::STATUS
@@ -1831,7 +1833,7 @@ impl Operation {
             Self::CherryPick { .. } => "cherry_pick",
             Self::TagAt { .. } => "tag_create",
             Self::Fetch => "fetch",
-            Self::Pull => "pull",
+            Self::Pull { .. } => "pull",
             Self::Push | Self::PushNewUpstream { .. } => "push",
             Self::SetUpstream { .. } => "set_upstream",
             Self::Recover {
@@ -1962,7 +1964,8 @@ impl Operation {
                 vec!["tag", "--no-sign", "--", name, commit]
             }
             Self::Fetch => vec!["fetch", "--all"],
-            Self::Pull => vec!["pull", "--ff-only"],
+            Self::Pull { autostash: true } => vec!["pull", "--autostash"],
+            Self::Pull { autostash: false } => vec!["pull"],
             Self::Push => vec!["push"],
             Self::SetUpstream { branch, upstream } => {
                 ensure!(upstream.starts_with("refs/remotes/"), "请选择远端分支");
@@ -1995,6 +1998,13 @@ impl Operation {
         };
         let stderr = trim(&out.stderr);
         let stdout = trim(&checked(out)?);
+        if matches!(self, Self::Pull { .. }) {
+            // Git can exit successfully even if restoring the autostash leaves conflicts.
+            ensure!(
+                run(root, &["ls-files", "--unmerged", "-z"])?.is_empty(),
+                "拉取后仍有文件冲突。请检查工作树和 stash 列表。\n{stderr}\n{stdout}"
+            );
+        }
         Ok(if stdout.is_empty() { stderr } else { stdout })
     }
 }
@@ -2149,7 +2159,7 @@ mod tests {
                 RefreshScope::HISTORY,
             ),
             (Operation::Fetch, RefreshScope::HISTORY),
-            (Operation::Pull, RefreshScope::BOTH),
+            (Operation::Pull { autostash: false }, RefreshScope::BOTH),
             (Operation::Push, RefreshScope::HISTORY),
             (
                 Operation::SetUpstream {
@@ -3150,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_fast_forwards_and_rejects_divergence() -> Result<()> {
+    fn pull_respects_fast_forward_and_divergence_policies() -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let root = sandbox.path();
         let sender = root.join("sender");
@@ -3169,7 +3179,6 @@ mod tests {
         git(root, &["clone", "--", "origin.git", "receiver with spaces"])?;
         git(&receiver, &["config", "user.name", "Refdesk test"])?;
         git(&receiver, &["config", "user.email", "test@example.invalid"])?;
-        // Give plain git pull a merge policy so a missing --ff-only cannot pass accidentally.
         git(&receiver, &["config", "pull.rebase", "false"])?;
 
         git(&sender, &["commit", "--allow-empty", "-m", "remote update"])?;
@@ -3177,7 +3186,7 @@ mod tests {
         Operation::Fetch.execute(&receiver)?;
         let mut moved = TargetedRead::Head(HeadUpdate::IfMoved(None));
         moved.prepare(&receiver);
-        Operation::Pull.execute(&receiver)?;
+        Operation::Pull { autostash: false }.execute(&receiver)?;
         let head = |worktree: &Path| run(worktree, &["rev-parse", "HEAD"]);
         assert_eq!(head(&receiver)?, head(&sender)?);
         assert!(matches!(
@@ -3196,14 +3205,76 @@ mod tests {
         )?;
         git(&sender, &["push", "origin", "main"])?;
 
-        let error = Operation::Pull.execute(&receiver).unwrap_err();
+        git(&receiver, &["config", "pull.ff", "only"])?;
+        let error = Operation::Pull { autostash: false }
+            .execute(&receiver)
+            .unwrap_err();
         assert!(error.to_string().contains("fast-forward"), "{error:#}");
         assert_eq!(head(&receiver)?, local_head);
         assert_eq!(
             run(&receiver, &["rev-parse", "origin/main"])?,
             head(&sender)?
         );
+        git(&receiver, &["config", "pull.ff", "true"])?;
+        Operation::Pull { autostash: false }.execute(&receiver)?;
+        assert_eq!(run(&receiver, &["rev-parse", "HEAD^1"])?, local_head);
+        assert_eq!(run(&receiver, &["rev-parse", "HEAD^2"])?, head(&sender)?);
         assert!(run(&receiver, &["status", "--porcelain"])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pull_uses_branch_rebase_and_configured_autostash() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let sender = tracking_fixture(sandbox.path())?;
+        let send = |args: &[&str]| checked(output(&sender, args, false)?);
+        std::fs::write(sender.join("notes"), "base\n")?;
+        send(&["add", "notes"])?;
+        send(&["commit", "-m", "add notes"])?;
+        send(&["push", "origin", "main"])?;
+        checked(output(
+            sandbox.path(),
+            &["clone", "bare remote.git", "receiver"],
+            false,
+        )?)?;
+        let receiver = sandbox.path().join("receiver");
+        let git = |args: &[&str]| checked(output(&receiver, args, false)?);
+        git(&["config", "user.name", "Refdesk test"])?;
+        git(&["config", "user.email", "test@example.invalid"])?;
+        git(&["config", "pull.rebase", "false"])?;
+        git(&["config", "branch.main.rebase", "true"])?;
+        std::fs::write(receiver.join("local"), "local commit\n")?;
+        git(&["add", "local"])?;
+        git(&["commit", "-m", "local change"])?;
+        let before = git(&["rev-parse", "HEAD"])?;
+        send(&["commit", "--allow-empty", "-m", "remote change"])?;
+        send(&["push", "origin", "main"])?;
+        let notes = receiver.join("notes");
+        std::fs::write(&notes, "local edit\n")?;
+        assert!(
+            Operation::Pull { autostash: false }
+                .execute(&receiver)
+                .is_err()
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"])?, before);
+        assert_eq!(std::fs::read(&notes)?, b"local edit\n");
+        git(&["config", "rebase.autoStash", "false"])?;
+        Operation::Pull { autostash: true }.execute(&receiver)?;
+        assert_eq!(git(&["rev-parse", "HEAD^"])?, send(&["rev-parse", "HEAD"])?);
+        assert_eq!(git(&["show", "HEAD:local"])?, b"local commit\n");
+        assert_eq!(std::fs::read_to_string(&notes)?.trim_end(), "local edit");
+        assert!(git(&["stash", "list"])?.is_empty());
+
+        std::fs::write(sender.join("notes"), "upstream edit\n")?;
+        send(&["commit", "-am", "edit notes upstream"])?;
+        send(&["push", "origin", "main"])?;
+        git(&["config", "rebase.autoStash", "true"])?;
+        let error = Operation::Pull { autostash: false }
+            .execute(&receiver)
+            .unwrap_err();
+        assert!(error.to_string().contains("冲突"), "{error:#}");
+        assert!(!git(&["ls-files", "--unmerged"])?.is_empty());
+        assert_eq!(git(&["show", "stash:notes"])?, b"local edit\n");
         Ok(())
     }
 

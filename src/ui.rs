@@ -793,7 +793,8 @@ impl Desk {
             && self.state().is_some_and(|state| state.history.is_some());
         let operations = [
             ("获取", Operation::Fetch),
-            ("拉取", Operation::Pull),
+            ("拉取", Operation::Pull { autostash: true }),
+            ("原始获取", Operation::Pull { autostash: false }),
             ("推送", Operation::Push),
         ];
         let refresh_label = "刷新";
@@ -848,12 +849,16 @@ impl Desk {
         if let (Some(root), Some((title, operation))) = (active, action) {
             match operation {
                 Operation::Fetch => self.operate(ctx, root, operation),
-                Operation::Pull => {
+                Operation::Pull { autostash } => {
                     self.dialog = Some(Dialog::Operation {
                         root,
                         operation,
                         title,
-                        question: "获取远程变更并仅允许快进更新当前分支。".into(),
+                        question: if autostash {
+                            "执行 git pull --autostash？Git 会在需要时临时保存本地修改，并在拉取后尝试恢复。"
+                        } else {
+                            "按当前分支的配置执行 git pull？"
+                        }.into(),
                     })
                 }
                 Operation::Push => self.choose_tracking_branch(ctx, root, None),

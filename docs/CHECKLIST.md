@@ -163,7 +163,7 @@
 
 - [x] 在以 `903a9f2` 为基线的 `strengthen-test-regressions` 工作树，用 Rust 1.100.0 Windows GNU 和 Git 2.53.0.windows.1 运行 `cargo fmt --check`、`cargo clippy --release --locked --offline --all-targets -- -D warnings`、`cargo test --release --locked --offline` 和 `openspec validate --all --strict`。28 项 Release 测试和 7 项 OpenSpec 校验通过。
 - [x] 注入临时的系统与全局签名配置、命令级配置和外部 `GIT_DIR`。再次运行 27 项主程序 Release 测试，全部通过。演示仓库脚本在注入全局配置和 Git 环境变量时也能生成隔离样例。
-- [x] 本地裸仓库验证远端可快进时正常更新，分叉时拉取报错、本地 HEAD 保持原值。两份真实 XLSX 通过 Windows Release 解析子进程核对稀疏坐标、值、带缓存结果的公式和新增工作表。
+- [x] 本地裸仓库验证快进、按配置合并分叉、仅快进时拒绝分叉，以及按分支配置变基。临时仓库验证了「原始获取」遵循自动暂存配置，「拉取」可显式启用自动暂存并恢复修改，以及恢复冲突时显示错误并保留 stash。两份真实 XLSX 通过 Windows Release 解析子进程核对稀疏坐标、值、带缓存结果的公式和新增工作表。
 - [x] Windows CI 工作流通过 `actionlint` 静态检查。
 - [ ] GitHub 托管 Windows MSVC runner 首轮执行。
 
