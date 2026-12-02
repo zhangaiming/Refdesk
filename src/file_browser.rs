@@ -1,0 +1,996 @@
+use crate::{
+    app::Desk,
+    git::{Change, PATH_LOG_PAGE, PathCommit},
+    layout::Pane,
+    ui::heading,
+};
+use eframe::egui;
+use nucleo_matcher::{
+    Config, Matcher, Utf32Str,
+    pattern::{Atom, AtomKind, CaseMatching, Normalization},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Sort {
+    #[default]
+    Grouped,
+    Path,
+    Name,
+    State,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Options {
+    pub untracked: bool,
+    pub unchanged: bool,
+    pub ignored: bool,
+    pub respect_ignores: bool,
+    pub sort: Sort,
+    pub fuzzy_sort: Sort,
+    pub regex: bool,
+    pub recursive: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            untracked: true,
+            unchanged: false,
+            ignored: false,
+            respect_ignores: true,
+            sort: Sort::Grouped,
+            fuzzy_sort: Sort::Grouped,
+            regex: false,
+            recursive: true,
+        }
+    }
+}
+
+impl Options {
+    pub fn fuzzy_active(&self, query: &str) -> bool {
+        !self.regex && !query.trim().is_empty()
+    }
+
+    pub fn active_sort(&self, query: &str) -> Sort {
+        if self.fuzzy_active(query) {
+            self.fuzzy_sort
+        } else {
+            self.sort
+        }
+    }
+}
+
+fn in_folder(path: &str, folder: &str, recursive: bool) -> bool {
+    if !recursive {
+        return path.rsplit_once('/').map_or("", |(parent, _)| parent) == folder;
+    }
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+pub(crate) enum FileQuery {
+    Empty,
+    Fuzzy {
+        filename_query: bool,
+        atom: Atom,
+        matcher: Box<Matcher>,
+        buffer: Vec<char>,
+    },
+    Regex(regex_automata::meta::Regex),
+}
+impl FileQuery {
+    pub(crate) fn new(query: &str, options: Options) -> Result<Self, String> {
+        if query.trim().is_empty() {
+            return Ok(Self::Empty);
+        }
+        if !options.regex {
+            let needle = query.trim().replace('\\', "/");
+            return Ok(Self::Fuzzy {
+                filename_query: !needle.contains('/'),
+                atom: Atom::new(
+                    &needle,
+                    CaseMatching::Ignore,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                    false,
+                ),
+                matcher: Box::new(Matcher::new(Config::DEFAULT.match_paths())),
+                buffer: Vec::new(),
+            });
+        }
+        regex_automata::meta::Regex::builder()
+            .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true))
+            .build(query)
+            .map(Self::Regex)
+            .map_err(|e| format!("{:#}", anyhow::Error::new(e)))
+    }
+    pub(crate) fn score(&mut self, path: &str) -> Option<(bool, u16)> {
+        match self {
+            Self::Fuzzy {
+                atom,
+                matcher,
+                buffer,
+                filename_query,
+            } => {
+                if *filename_query {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    if let Some(score) = atom.score(Utf32Str::new(name, buffer), matcher) {
+                        return Some((true, score));
+                    }
+                    if name == path {
+                        return None;
+                    }
+                }
+                atom.score(Utf32Str::new(path, buffer), matcher)
+                    .map(|score| (false, score))
+            }
+            Self::Empty => Some((false, 0)),
+            Self::Regex(re) => (re.is_match(path)
+                || path
+                    .rsplit_once('/')
+                    .is_some_and(|(_, name)| re.is_match(name)))
+            .then_some((false, 0)),
+        }
+    }
+}
+
+pub(crate) struct Paths {
+    files: Vec<Change>,
+    dirs: BTreeMap<String, Vec<String>>,
+}
+impl Paths {
+    pub fn new(changes: &[Change], extras: &[Change]) -> Self {
+        let occupied: BTreeSet<&str> = changes
+            .iter()
+            .flat_map(|f| {
+                std::iter::once(f.path.as_str())
+                    .chain(f.old_path.as_deref().filter(|_| f.code == 'R'))
+            })
+            .collect();
+        let mut files = changes.to_vec();
+        files.extend(
+            extras
+                .iter()
+                .filter(|f| !occupied.contains(f.path.as_str()))
+                .cloned(),
+        );
+        let mut dirs = BTreeMap::<String, Vec<String>>::new();
+        let mut seen = BTreeSet::new();
+        for f in &files {
+            let mut path = f.path.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if !seen.insert(parent) {
+                    break;
+                }
+                dirs.entry(
+                    parent
+                        .rsplit_once('/')
+                        .map_or("", |(dir, _)| dir)
+                        .to_owned(),
+                )
+                .or_default()
+                .push(parent.to_owned());
+                path = parent;
+            }
+        }
+        for children in dirs.values_mut() {
+            children.sort();
+        }
+        Self { files, dirs }
+    }
+    fn matching(
+        &self,
+        query: &mut FileQuery,
+        folder: &str,
+        options: Options,
+        canceled: impl Fn() -> bool,
+    ) -> Vec<Change> {
+        let empty = matches!(query, FileQuery::Empty);
+        let sort = if matches!(query, FileQuery::Fuzzy { .. }) {
+            options.fuzzy_sort
+        } else {
+            options.sort
+        };
+        let mut rows: Vec<_> = self
+            .files
+            .iter()
+            .enumerate()
+            .take_while(|(i, _)| i % 256 != 0 || !canceled())
+            .map(|(_, file)| file)
+            .filter(|file| {
+                in_folder(&file.path, folder, options.recursive)
+                    && (!empty
+                        || match file.code {
+                            '?' => options.untracked,
+                            '=' => options.unchanged,
+                            '!' => options.ignored,
+                            _ => true,
+                        })
+            })
+            .filter_map(|file| query.score(&file.path).map(|score| (score, file)))
+            .collect();
+        if canceled() {
+            return Vec::new();
+        }
+        rows.sort_by(|(sa, a), (sb, b)| {
+            let field = match sort {
+                Sort::Grouped if !empty => {
+                    let secondary = |file: &Change| matches!(file.code, '?' | '=' | '!');
+                    secondary(a).cmp(&secondary(b)).then_with(|| sb.cmp(sa))
+                }
+                Sort::Grouped => sb.cmp(sa),
+                Sort::Path => std::cmp::Ordering::Equal,
+                Sort::Name => a.path.rsplit('/').next().cmp(&b.path.rsplit('/').next()),
+                Sort::State => a.code.cmp(&b.code),
+            };
+            field.then_with(|| a.path.cmp(&b.path))
+        });
+        rows.into_iter().map(|(_, file)| file.clone()).collect()
+    }
+}
+
+type CatalogResult = Result<Arc<Vec<Change>>, String>;
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SearchKey {
+    pub query: String,
+    pub folder: String,
+    pub options: Options,
+    pub grouped: bool,
+    pub collapsed: Vec<crate::ui_inspector::FileGroup>,
+}
+
+pub(crate) struct SearchResult {
+    pub error: Option<String>,
+    pub listing: crate::ui_inspector::FileListing,
+}
+impl SearchKey {
+    pub fn search(&self, paths: &Paths, canceled: impl Fn() -> bool) -> Option<SearchResult> {
+        let mut pattern = FileQuery::new(&self.query, self.options);
+        let files = pattern
+            .as_mut()
+            .map(|p| paths.matching(p, &self.folder, self.options, &canceled))
+            .unwrap_or_default();
+        if canceled() {
+            return None;
+        }
+        Some(SearchResult {
+            error: pattern.err(),
+            listing: crate::ui_inspector::FileListing::new(
+                Arc::new(files),
+                self.grouped,
+                &self.collapsed,
+            ),
+        })
+    }
+}
+#[derive(Default)]
+pub(crate) struct Browser {
+    pub options: Options,
+    pub select_first: bool,
+    pub folder: String,
+    pub source: Option<(Option<String>, u64)>,
+    pub request: u64,
+    pub ignored_scope: crate::git::IgnoredScope,
+    pub exception_draft: Option<String>,
+    pub catalog: Option<CatalogResult>,
+    pub paths: Option<Arc<Paths>>,
+    pub index_request: u64,
+    pub search_key: Option<SearchKey>,
+    pub search_token: Arc<()>,
+    pub search_request: u64,
+    pub rendered_request: u64,
+    pub result: Option<Arc<SearchResult>>,
+    pub log: Option<PathLog>,
+}
+impl Browser {
+    pub fn invalidate(&mut self) {
+        self.paths = None;
+        self.index_request = 0;
+        self.search_key = None;
+        self.search_token = Arc::new(());
+        self.search_request = 0;
+        self.result = None;
+    }
+    pub fn reset(&mut self) {
+        *self = Self {
+            options: self.options,
+            ..Self::default()
+        };
+    }
+    #[cfg(test)]
+    fn visible(&mut self, query: &str) -> Arc<Vec<Change>> {
+        let key = SearchKey {
+            query: query.into(),
+            folder: self.folder.clone(),
+            options: self.options,
+            grouped: false,
+            collapsed: Vec::new(),
+        };
+        let result = Arc::new(key.search(self.paths.as_ref().unwrap(), || false).unwrap());
+        self.result = Some(result.clone());
+        result.listing.files.clone()
+    }
+    pub fn progress(&self, ui: &mut egui::Ui) {
+        match &self.catalog {
+            None if self.request != 0 => {
+                ui.spinner();
+            }
+            Some(Err(err)) => {
+                ui.colored_label(crate::theme::palette(ui.ctx()).removed.foreground, err);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) struct PathLog {
+    pub path: String,
+    pub directory: bool,
+    pub revision: Option<String>,
+    pub request: u64,
+    pub rows: Vec<PathCommit>,
+    pub busy: bool,
+    pub more: bool,
+    error: Option<String>,
+}
+impl PathLog {
+    pub fn new(path: String, directory: bool, revision: Option<String>) -> Self {
+        Self {
+            path,
+            directory,
+            revision,
+            request: 0,
+            rows: vec![],
+            busy: false,
+            more: true,
+            error: None,
+        }
+    }
+    pub fn finish(&mut self, result: Result<(Option<String>, Vec<PathCommit>), String>) {
+        self.busy = false;
+        match result {
+            Ok((revision, mut rows)) => {
+                self.revision = revision;
+                self.error = None;
+                self.more = rows.len() > PATH_LOG_PAGE;
+                rows.truncate(PATH_LOG_PAGE);
+                self.rows.extend(rows);
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+}
+
+fn directory_rows(
+    ui: &mut egui::Ui,
+    dirs: &BTreeMap<String, Vec<String>>,
+    parent: &str,
+    selected: &mut String,
+    history: &mut Option<String>,
+) {
+    let Some(children) = dirs.get(parent) else {
+        return;
+    };
+    for path in children {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let label = |ui: &mut egui::Ui, selected: &mut String, history: &mut Option<String>| {
+            let response = ui.selectable_label(selected == path, name);
+            if response.clicked() {
+                selected.clone_from(path);
+            }
+            response.context_menu(|ui| {
+                if ui.button("查看历史").clicked() {
+                    *history = Some(path.clone());
+                    ui.close_menu();
+                }
+            });
+        };
+        if dirs.contains_key(path) {
+            let id = ui.make_persistent_id(("dir", path));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                .show_header(ui, |ui| label(ui, selected, history))
+                .body(|ui| directory_rows(ui, dirs, path, selected, history));
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(ui.spacing().indent);
+                label(ui, selected, history);
+            });
+        }
+    }
+}
+
+impl Desk {
+    pub(crate) fn directory_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        heading(ui, Pane::Directories, "目录树", None);
+        self.prepare_browser(ctx, true);
+        self.browser.progress(ui);
+        let mut history = None;
+        let root_label = if self.browser.options.recursive {
+            "整个仓库"
+        } else {
+            "仓库根目录"
+        };
+        let root = ui.selectable_label(self.browser.folder.is_empty(), root_label);
+        if root.clicked() {
+            self.browser.folder.clear();
+        }
+        root.context_menu(|ui| {
+            if ui.button("查看历史").clicked() {
+                history = Some(String::new());
+                ui.close_menu();
+            }
+        });
+        if let Some(paths) = &self.browser.paths {
+            egui::ScrollArea::both()
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.push_id(&self.active, |ui| {
+                        directory_rows(ui, &paths.dirs, "", &mut self.browser.folder, &mut history)
+                    });
+                });
+        }
+        if let Some(path) = history {
+            self.show_path_log(ctx, path, true);
+        }
+    }
+    pub(crate) fn path_log_window(&mut self, ctx: &egui::Context) {
+        let Some(log) = &self.browser.log else { return };
+        let mut next = false;
+        let title = format!(
+            "提交历史 · {}",
+            if log.path.is_empty() {
+                "整个仓库"
+            } else {
+                &log.path
+            }
+        );
+        let window = crate::ui_dialogs::dialog_window(ctx, &title)
+            .id(egui::Id::new("path-log"))
+            .default_width(600.0);
+        let close = crate::ui_dialogs::show_dialog(window, ctx, &title, self.focused, |ui| {
+            egui::ScrollArea::both()
+                .id_salt(("path-log-rows", &log.path, &log.revision))
+                .max_height(400.0)
+                .show_rows(ui, 20.0, log.rows.len(), |ui, range| {
+                    for row in &log.rows[range] {
+                        let response = ui.selectable_label(
+                            false,
+                            format!(
+                                "{}   {}   {}   {}",
+                                &row.id[..8],
+                                row.date,
+                                row.author,
+                                row.subject
+                            ),
+                        );
+                        response.context_menu(|ui| {
+                            if ui.button("复制 SHA").clicked() {
+                                ui.ctx().copy_text(row.id.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
+            if log.busy {
+                ui.spinner();
+            } else if let Some(error) = &log.error {
+                ui.label(error);
+                next = ui.button("重试").clicked();
+            } else if log.more {
+                next = ui.button("加载更多").clicked();
+            } else if log.rows.is_empty() {
+                ui.label("此路径没有提交历史");
+            }
+        });
+        if close {
+            self.browser.log = None;
+        } else if next {
+            self.more_path_log(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Area;
+    fn entry(path: &str, code: char) -> Change {
+        Change {
+            path: path.into(),
+            code,
+            area: Area::Unstaged,
+            old_path: None,
+            left_gitlink: false,
+            right_gitlink: false,
+        }
+    }
+    #[test]
+    fn fuzzy_abbreviations_rank_matches_and_respect_scope_and_sort() {
+        let mut browser = Browser {
+            paths: Some(Arc::new(Paths::new(
+                &[
+                    entry("a/uixxxxhxxxxist.rs", '?'),
+                    entry("z/uihist.rs", '!'),
+                    entry("z/history_ui.rs", 'M'),
+                    entry("z/目录树.rs", '='),
+                ],
+                &[],
+            ))),
+            ..Default::default()
+        };
+        let rows = browser.visible("UIHIST");
+        assert_eq!(
+            rows.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["z/uihist.rs", "a/uixxxxhxxxxist.rs"]
+        );
+        browser.options.fuzzy_sort = Sort::Path;
+        assert_eq!(browser.visible("uihist")[0].path, "a/uixxxxhxxxxist.rs");
+        browser.folder = "z".into();
+        assert_eq!(browser.visible("uihist").len(), 1);
+        assert_eq!(browser.visible("目树")[0].path, "z/目录树.rs");
+        assert_eq!(browser.visible("")[0].path, "z/history_ui.rs");
+    }
+
+    #[test]
+    fn ghoul_service_prefers_filename_hits_even_when_browsing_by_path() {
+        let asset = "Assets/Res/AutoGen/ServicesAssets/GhoulSealServiceAsset.asset";
+        let source = "Assets/Scripts/Game/GhoulSeal/GhoulSealServiceAsset.cs";
+        let unrelated = "Assets/Res/AutoGen/ServicesAssets/HeroSoulGameServiceAsset.asset";
+        let mut browser = Browser {
+            options: serde_json::from_str(r#"{"sort":"Path","unchanged":true}"#).unwrap(),
+            paths: Some(Arc::new(Paths::new(
+                &[entry(asset, '='), entry(unrelated, '='), entry(source, '=')],
+                &[],
+            ))),
+            ..Default::default()
+        };
+        let names =
+            |rows: Arc<Vec<Change>>| rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            names(browser.visible("GhoulService")),
+            [asset, source, unrelated]
+        );
+        assert_eq!(names(browser.visible("")), [asset, unrelated, source]);
+        browser.options.fuzzy_sort = Sort::Path;
+        assert_eq!(
+            names(browser.visible("GhoulService")),
+            [asset, unrelated, source]
+        );
+    }
+
+    #[test]
+    fn regex_matches_names_and_paths_and_recovers_from_invalid_input() {
+        let mut browser = Browser {
+            paths: Some(Arc::new(Paths::new(
+                &[
+                    entry("src/UI_menu.rs", '='),
+                    entry("test/ui_1.rs", '!'),
+                    entry("src/ui_menuXrs", 'M'),
+                ],
+                &[],
+            ))),
+            ..Default::default()
+        };
+        let pattern = r"^ui_\w+\.rs$";
+        assert!(browser.visible(pattern).is_empty());
+        browser.options.regex = true;
+        assert_eq!(browser.visible(pattern).len(), 2);
+        assert_eq!(browser.visible(r"^src/UI_.*\.rs$").len(), 1);
+        browser.folder = "test".into();
+        assert_eq!(browser.visible(r"^ui_\d\.rs$")[0].path, "test/ui_1.rs");
+        assert!(browser.visible("[").is_empty());
+        assert!(browser.result.as_ref().unwrap().error.as_ref().is_some());
+        assert_eq!(browser.visible(pattern).len(), 1);
+        assert!(browser.result.as_ref().unwrap().error.as_ref().is_none());
+        assert!(browser.visible("").is_empty());
+    }
+
+    #[test]
+    fn directory_depth_filters_browsing_and_search_at_root_and_in_folders() {
+        let mut browser = Browser {
+            paths: Some(Arc::new(Paths::new(
+                &[
+                    entry("a.txt", 'M'),
+                    entry("a/b.txt", 'M'),
+                    entry("a/sub/c.txt", '?'),
+                    entry("ab/d.txt", 'M'),
+                ],
+                &[],
+            ))),
+            ..Default::default()
+        };
+        assert!(serde_json::from_str::<Options>("{}").unwrap().recursive);
+        for (query, regex) in [("", false), ("tt", false), (r"\.txt$", true)] {
+            browser.options.regex = regex;
+            browser.folder.clear();
+            browser.options.recursive = true;
+            assert_eq!(browser.visible(query).len(), 4);
+            browser.options.recursive = false;
+            assert_eq!(browser.visible(query).len(), 1);
+            assert_eq!(browser.visible(query)[0].path, "a.txt");
+            browser.folder = "a".into();
+            assert_eq!(browser.visible(query).len(), 1);
+            assert_eq!(browser.visible(query)[0].path, "a/b.txt");
+            browser.options.recursive = true;
+            assert_eq!(browser.visible(query).len(), 2);
+        }
+    }
+
+    #[test]
+    fn search_includes_hidden_states_and_sorting_preserves_directory_boundaries() {
+        let paths = Paths::new(
+            &[entry("a/z.txt", 'M'), entry("a/sub/b.txt", '?')],
+            &[
+                entry("a/z.txt", '='),
+                entry("ab/a.txt", '='),
+                entry("a/sub/a.txt", '!'),
+            ],
+        );
+        assert_eq!(paths.dirs[""], ["a", "ab"]);
+        assert_eq!(paths.dirs["a"], ["a/sub"]);
+        let filter = |q: &str, folder: &str, options: Options| {
+            paths.matching(
+                &mut FileQuery::new(q, options).unwrap(),
+                folder,
+                options,
+                || false,
+            )
+        };
+        let names = |rows: Vec<Change>| rows.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        let mut opts = Options {
+            untracked: false,
+            ..Options::default()
+        };
+        assert_eq!(names(filter("", "", opts)), ["a/z.txt"]);
+        assert_eq!(filter("TXT", "", opts).len(), 4);
+        assert_eq!(filter(r"a\sub", "", opts).len(), 2);
+        opts.ignored = true;
+        opts.untracked = true;
+        opts.unchanged = true;
+        assert_eq!(
+            names(filter("", "a", opts)),
+            ["a/sub/a.txt", "a/sub/b.txt", "a/z.txt"]
+        );
+        opts.sort = Sort::Path;
+        assert_eq!(
+            names(filter("", "", opts)),
+            ["a/sub/a.txt", "a/sub/b.txt", "a/z.txt", "ab/a.txt"]
+        );
+        opts.sort = Sort::Name;
+        assert_eq!(
+            names(filter("", "", opts)),
+            ["a/sub/a.txt", "ab/a.txt", "a/sub/b.txt", "a/z.txt"]
+        );
+        opts.sort = Sort::State;
+        assert_eq!(
+            filter("", "", opts)
+                .iter()
+                .map(|f| f.code)
+                .collect::<String>(),
+            "!=?M"
+        );
+    }
+    #[test]
+    fn file_panel_search_and_path_menus_use_the_clicked_path() -> anyhow::Result<()> {
+        // Desk loads and saves the session at startup. Isolate its settings in a child process.
+        const CHILD: &str = "REFDESK_TEST_BROWSER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "file_browser::tests::file_panel_search_and_path_menus_use_the_clicked_path",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("REFDESK_CONFIG", temp.path().join("settings.json"))
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        }
+        use egui::{Event, PointerButton, Pos2};
+        use std::time::{Duration, Instant};
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let git = |args: &[&str]| -> anyhow::Result<()> {
+            let out = crate::git::fixture_command(root).args(args).output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+        git(&["init", "-b", "main"])?;
+        std::fs::create_dir(root.join("docs"))?;
+        std::fs::write(root.join("docs/notes.txt"), "notes")?;
+        std::fs::write(root.join(".gitignore"), "ignored.txt")?;
+        git(&["add", "."])?;
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "Add notes",
+        ])?;
+        std::fs::write(root.join("ignored.txt"), "ignored")?;
+        std::fs::write(root.join("example.cs"), "class Example {}")?;
+        std::fs::write(root.join("report.CsV"), "value")?;
+        let ctx = egui::Context::default();
+        let mut desk = Desk::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            vec![root.into()],
+            false,
+            Instant::now(),
+        );
+        let frame = |desk: &mut Desk, events| {
+            desk.events(&ctx);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("dirs")
+                        .exact_width(180.0)
+                        .show(ctx, |ui| {
+                            let pane_right = ui.available_rect_before_wrap().right();
+                            let tree = ui.scope(|ui| desk.directory_panel(ui, ctx));
+                            if desk.browser.paths.is_some() {
+                                assert!(
+                                    (tree.response.rect.right() - pane_right).abs() <= 1.0,
+                                    "directory tree should fill the pane even for short names"
+                                );
+                            }
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| desk.files(ui, ctx));
+                    desk.path_log_window(ctx);
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some((t.galley.job.text.clone(), t.pos + t.galley.size() * 0.5))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let find = |desk: &mut Desk, text: &str, rightmost: bool| {
+            let started = Instant::now();
+            loop {
+                let rows = frame(desk, vec![]);
+                if let Some((_, pos)) = rows
+                    .iter()
+                    .filter(|(s, _)| s == text)
+                    .max_by_key(|(_, p)| if rightmost { p.x as i32 } else { -(p.x as i32) })
+                {
+                    break *pos;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(4),
+                    "missing {text:?}: {rows:?}"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let click = |desk: &mut Desk, pos: Pos2, button| {
+            frame(desk, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    desk,
+                    vec![Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        for (name, app, visuals) in [
+            (
+                "example.cs",
+                crate::desktop_apps::App::Code,
+                egui::Visuals::dark(),
+            ),
+            (
+                "report.CsV",
+                crate::desktop_apps::App::Excel,
+                egui::Visuals::light(),
+            ),
+        ] {
+            ctx.set_visuals(visuals);
+            let row = find(&mut desk, name, true);
+            click(&mut desk, row, PointerButton::Secondary);
+            find(&mut desk, "打开方式", false);
+            let label = format!("用 {} 打开", app.name());
+            assert_eq!(
+                frame(&mut desk, vec![])
+                    .iter()
+                    .any(|(text, _)| text == &label),
+                crate::desktop_apps::installed()
+                    .iter()
+                    .any(|item| item.app == app)
+            );
+            let copy = find(&mut desk, "复制路径", false);
+            click(&mut desk, copy, PointerButton::Primary);
+        }
+        find(&mut desk, "模糊搜索…", false);
+        let mode = find(&mut desk, ".*", false);
+        click(&mut desk, mode, PointerButton::Primary);
+        find(&mut desk, "正则表达式…", false);
+        click(&mut desk, mode, PointerButton::Primary);
+        find(&mut desk, "模糊搜索…", false);
+        click(&mut desk, mode, PointerButton::Primary);
+        let pos = find(&mut desk, "正则表达式…", false);
+        click(&mut desk, pos, PointerButton::Primary);
+        frame(&mut desk, vec![Event::Text(r"^[a-z]+\.txt$".into())]);
+        find(&mut desk, "notes.txt", true);
+        assert!(
+            !frame(&mut desk, vec![])
+                .iter()
+                .any(|(text, _)| text == "ignored.txt")
+        );
+        let filter = find(&mut desk, "筛选", false);
+        click(&mut desk, filter, PointerButton::Primary);
+        let respect = find(&mut desk, "搜索时遵循 .gitignore", false);
+        click(&mut desk, respect, PointerButton::Primary);
+        find(&mut desk, "ignored.txt", true);
+        if !frame(&mut desk, vec![])
+            .iter()
+            .any(|(text, _)| text == "搜索时遵循 .gitignore")
+        {
+            click(&mut desk, filter, PointerButton::Primary);
+        }
+        let respect = find(&mut desk, "搜索时遵循 .gitignore", false);
+        click(&mut desk, respect, PointerButton::Primary);
+        find(&mut desk, "notes.txt", true);
+        assert!(
+            !frame(&mut desk, vec![])
+                .iter()
+                .any(|(text, _)| text == "ignored.txt")
+        );
+        if !frame(&mut desk, vec![])
+            .iter()
+            .any(|(text, _)| text == "搜索例外路径…")
+        {
+            click(&mut desk, filter, PointerButton::Primary);
+        }
+        let edit = find(&mut desk, "搜索例外路径…", false);
+        click(&mut desk, edit, PointerButton::Primary);
+        let field = find(&mut desk, "例如：Library/Reports", false);
+        click(&mut desk, field, PointerButton::Primary);
+        frame(&mut desk, vec![Event::Text("ignored.txt".into())]);
+        let save = find(&mut desk, "保存", false);
+        click(&mut desk, save, PointerButton::Primary);
+        assert!(desk.browser.options.respect_ignores);
+        assert_eq!(
+            crate::settings::Settings::load()?.search_ignore_exceptions
+                [desk.active.as_ref().unwrap()],
+            ["ignored.txt"]
+        );
+        find(&mut desk, "ignored.txt", true);
+        for (expected, visuals) in [
+            (false, egui::Visuals::light()),
+            (true, egui::Visuals::dark()),
+        ] {
+            ctx.set_visuals(visuals);
+            let filter = find(&mut desk, "筛选", false);
+            if !frame(&mut desk, vec![])
+                .iter()
+                .any(|(text, _)| text == "包含子目录")
+            {
+                click(&mut desk, filter, PointerButton::Primary);
+            }
+            let toggle = find(&mut desk, "包含子目录", false);
+            click(&mut desk, toggle, PointerButton::Primary);
+            assert_eq!(desk.settings.file_view.recursive, expected);
+            find(&mut desk, "ignored.txt", true);
+            let rows = frame(&mut desk, vec![]);
+            assert_eq!(rows.iter().any(|(text, _)| text == "notes.txt"), expected);
+            assert!(rows.iter().any(|(text, _)| text == "ignored.txt"));
+            if rows.iter().any(|(text, _)| text == "包含子目录") {
+                click(&mut desk, filter, PointerButton::Primary);
+            }
+        }
+        let name = find(&mut desk, "notes.txt", true);
+        click(&mut desk, name, PointerButton::Secondary);
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            ctx.set_visuals(visuals);
+            find(&mut desk, "打开", false);
+            find(&mut desk, "打开文件管理器", false);
+        }
+        let log = find(&mut desk, "查看历史", false);
+        click(&mut desk, log, PointerButton::Primary);
+        assert_eq!(desk.browser.log.as_ref().unwrap().path, "docs/notes.txt");
+        let started = Instant::now();
+        while desk.browser.log.as_ref().unwrap().busy {
+            frame(&mut desk, vec![]);
+            assert!(started.elapsed() < Duration::from_secs(4));
+        }
+        assert_eq!(
+            desk.browser.log.as_ref().unwrap().rows[0].subject,
+            "Add notes"
+        );
+        desk.browser.log = None;
+        frame(&mut desk, vec![]);
+        let dir = find(&mut desk, "docs", true);
+        click(&mut desk, dir, PointerButton::Secondary);
+        let log = find(&mut desk, "查看历史", false);
+        click(&mut desk, log, PointerButton::Primary);
+        let log = desk.browser.log.take().unwrap();
+        assert!(log.directory);
+        assert_eq!(log.path, "docs");
+        frame(&mut desk, vec![]);
+        let dir = find(&mut desk, "docs", false);
+        click(&mut desk, dir, PointerButton::Primary);
+        assert_eq!(desk.browser.folder, "docs");
+        find(&mut desk, "notes.txt", true);
+        let visible = frame(&mut desk, vec![]);
+        assert!(visible.iter().any(|(s, _)| s == "notes.txt"));
+        assert!(!visible.iter().any(|(s, _)| s == "ignored.txt"));
+        let mut large: Vec<_> = (0..100_000)
+            .map(|i| entry(&format!("assets/Item{i:06}.cs"), '='))
+            .collect();
+        large.push(entry("src/ItemModified.cs", 'M'));
+        large.push(entry("src/ItemMod.cs", '?'));
+        desk.settings.search_ignore_exceptions.clear();
+        desk.browser.ignored_scope = crate::git::IgnoredScope::None;
+        desk.browser.paths = Some(Arc::new(Paths::new(&large, &[])));
+        desk.browser.folder.clear();
+        desk.browser.options.regex = false;
+        desk.file_query.clear();
+        let field = find(&mut desk, "模糊搜索…", false);
+        click(&mut desk, field, PointerButton::Primary);
+        let start = Instant::now();
+        frame(&mut desk, vec![Event::Text("item".into())]);
+        let broad = desk.browser.search_request;
+        let first_frame = start.elapsed();
+        let start = Instant::now();
+        frame(&mut desk, vec![Event::Text("mod".into())]);
+        let second_frame = start.elapsed();
+        assert_eq!(desk.file_query, "itemmod");
+        assert!(desk.browser.search_request > broad);
+        find(&mut desk, "ItemModified.cs", true);
+        let result = desk.browser.result.as_ref().unwrap();
+        assert_eq!(result.listing.files.len(), 2);
+        assert_eq!(result.listing.files[0].code, 'M');
+        assert_eq!(result.listing.files[1].code, '?');
+        let mut broad_key = desk.browser.search_key.clone().unwrap();
+        broad_key.query = "item".into();
+        let start = Instant::now();
+        let baseline = broad_key
+            .search(desk.browser.paths.as_ref().unwrap(), || false)
+            .unwrap();
+        assert_eq!(baseline.listing.files.len(), 100_002);
+        eprintln!(
+            "100002-path replay: broad query computation {:?}, input frames {:?} and {:?}",
+            start.elapsed(),
+            first_frame,
+            second_frame
+        );
+
+        Ok(())
+    }
+}

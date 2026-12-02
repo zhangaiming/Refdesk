@@ -196,11 +196,18 @@ impl Change {
     }
 
     pub fn index_operation(&self) -> Option<Operation> {
+        if self.browse_only() {
+            return None;
+        }
         match self.area {
             Area::Staged => Some(Operation::Unstage(self.index_paths().cloned().collect())),
             Area::Unstaged => Some(Operation::Stage(self.index_paths().cloned().collect())),
             Area::Commit => None,
         }
+    }
+
+    pub(crate) fn browse_only(&self) -> bool {
+        matches!(self.code, '=' | '!')
     }
 
     pub fn is_gitlink(&self) -> bool {
@@ -1129,7 +1136,7 @@ pub fn compare(file: &Change, details: Option<&Details>, head: Option<&str>) -> 
         ),
         Area::Unstaged => (Version::Index, Version::Worktree, Version::Index),
     };
-    if matches!(file.code, 'A' | '?') {
+    if matches!(file.code, 'A' | '?' | '!') {
         left = Version::Empty;
     }
     if file.code == 'D' {
@@ -1144,6 +1151,179 @@ pub fn compare(file: &Change, details: Option<&Details>, head: Option<&str>) -> 
         left_gitlink: file.left_gitlink,
         right_gitlink: file.right_gitlink,
     }
+}
+
+/// Extra rows for browsing; these never enter the worktree status used for writes.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) enum IgnoredScope {
+    #[default]
+    None,
+    All,
+    Paths(Vec<String>),
+}
+
+pub(crate) fn exception_paths<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for line in lines.map(str::trim).filter(|line| !line.is_empty()) {
+        let normalized = line.replace('\\', "/");
+        let path = normalized.trim_end_matches('/');
+        ensure!(
+            !path.is_empty()
+                && !path.contains('\0')
+                && !path.as_bytes().get(1).is_some_and(|&c| c == b':')
+                && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+            "请输入仓库相对路径：{line}"
+        );
+        paths.push(path.to_owned());
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+pub(crate) fn browse_files(
+    root: &Path,
+    revision: Option<&str>,
+    ignored: &IgnoredScope,
+) -> Result<Vec<Change>> {
+    let mut files = Vec::new();
+    let mut append = |bytes: Vec<u8>, code, area, with_mode| -> Result<()> {
+        for record in bytes
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let (path, gitlink) = if with_mode {
+                let tab = record
+                    .iter()
+                    .position(|b| *b == b'\t')
+                    .context("无法读取 Git 路径")?;
+                if record.starts_with(b"S ") {
+                    continue;
+                }
+                (
+                    &record[tab + 1..],
+                    record[..tab].starts_with(b"160000") || record[..tab].starts_with(b"H 160000"),
+                )
+            } else {
+                (record, false)
+            };
+            files.push(Change {
+                path: string(path),
+                old_path: None,
+                code,
+                area,
+                left_gitlink: gitlink,
+                right_gitlink: gitlink,
+            });
+        }
+        Ok(())
+    };
+    if let Some(id) = revision {
+        ensure!(oid(id), "无效的提交标识");
+        append(run(root, &["ls-tree", "-rz", id])?, '=', Area::Commit, true)?;
+    } else {
+        append(
+            run(root, &["ls-files", "-t", "--stage", "-z"])?,
+            '=',
+            Area::Unstaged,
+            true,
+        )?;
+        let paths = match ignored {
+            IgnoredScope::None => return Ok(files),
+            IgnoredScope::All => Vec::new(),
+            IgnoredScope::Paths(paths) => {
+                let paths = exception_paths(paths.iter().map(String::as_str))?;
+                if paths.is_empty() {
+                    return Ok(files);
+                }
+                paths
+            }
+        };
+        let mut args = vec![
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        append(run(root, &args)?, '!', Area::Unstaged, false)?;
+    }
+    Ok(files)
+}
+
+pub(crate) const PATH_LOG_PAGE: usize = 100;
+
+pub(crate) struct PathCommit {
+    pub id: String,
+    pub date: String,
+    pub author: String,
+    pub subject: String,
+}
+
+pub(crate) fn path_log_head(root: &Path) -> Result<Option<String>> {
+    let out = output(
+        root,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        true,
+    )?;
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let id = trim(&checked(out)?);
+    ensure!(oid(&id), "无法读取当前提交");
+    Ok(Some(id))
+}
+
+pub(crate) fn path_log(
+    root: &Path,
+    revision: &str,
+    path: &str,
+    directory: bool,
+    skip: usize,
+) -> Result<Vec<PathCommit>> {
+    ensure!(oid(revision), "无效的提交标识");
+    if !path.is_empty() {
+        safe_relative(path)?;
+    }
+    let skip = format!("--skip={skip}");
+    let limit = format!("--max-count={}", PATH_LOG_PAGE + 1);
+    let mut args = vec![
+        "log",
+        "-z",
+        "--format=%H%x00%as%x00%an%x00%s",
+        &limit,
+        &skip,
+    ];
+    if !directory {
+        args.push("--follow");
+    }
+    args.extend([revision, "--"]);
+    if !path.is_empty() {
+        args.push(path);
+    }
+    let bytes = run(root, &args)?;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut fields = bytes
+        .strip_suffix(&[0])
+        .unwrap_or(&bytes)
+        .split(|b| *b == 0);
+    let mut rows = Vec::new();
+    while let Some(id) = fields.next() {
+        let id = string(id);
+        ensure!(oid(&id), "无法读取路径历史");
+        let mut field = || fields.next().map(string).context("路径历史不完整");
+        rows.push(PathCommit {
+            id,
+            date: field()?,
+            author: field()?,
+            subject: field()?,
+        });
+    }
+    Ok(rows)
 }
 
 pub fn safe_relative(path: &str) -> Result<&Path> {
@@ -3156,6 +3336,87 @@ mod tests {
         assert_eq!(remote_head(&original)?, before);
         assert!(tracking_options(&root, None)?.is_none());
         assert!(push("origin").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_and_log_use_literal_paths_and_the_selected_revision() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = tracking_fixture(sandbox.path())?;
+        let git = |args: &[&str]| checked(output(&root, args, false)?);
+        let dir = "文件 [1]";
+        std::fs::create_dir(root.join(dir))?;
+        let path = format!("{dir}/notes.txt");
+        std::fs::write(root.join(&path), "old")?;
+        std::fs::write(root.join(".gitignore"), "cache/\n")?;
+        git(&["add", "--", "."])?;
+        git(&["commit", "-m", "add notes"])?;
+        let base = trim(&git(&["rev-parse", "HEAD"])?);
+        let renamed = format!("{dir}/renamed.txt");
+        git(&["mv", "--", &path, &renamed])?;
+        git(&["commit", "-m", "rename notes"])?;
+        git(&["commit", "--allow-empty", "-m", "unrelated"])?;
+        let head = trim(&git(&["rev-parse", "HEAD"])?);
+        std::fs::create_dir(root.join("cache"))?;
+        std::fs::write(root.join("cache/ignored.tmp"), "ignored")?;
+        std::fs::write(root.join("new.txt"), "new")?;
+        std::fs::create_dir_all(root.join("cache/keep [1]"))?;
+        std::fs::write(root.join("cache/keep [1]/child.tmp"), "keep")?;
+        std::fs::write(root.join(dir).join(".gitignore"), "*.tmp\n!public.tmp\n")?;
+        std::fs::write(root.join(dir).join("secret.tmp"), "nested")?;
+        std::fs::write(root.join(dir).join("public.tmp"), "visible")?;
+        let allow = IgnoredScope::Paths(exception_paths(
+            ["cache/keep [1]/", "文件 [1]/secret.tmp"].into_iter(),
+        )?);
+        let scoped = browse_files(&root, None, &allow)?;
+        let allowed: std::collections::BTreeSet<_> = scoped
+            .iter()
+            .filter(|f| f.code == '!')
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            allowed,
+            ["cache/keep [1]/child.tmp", "文件 [1]/secret.tmp"].into()
+        );
+        assert!(
+            browse_files(&root, None, &IgnoredScope::None)?
+                .iter()
+                .all(|f| f.code != '!')
+        );
+        assert!(exception_paths(["../cache"].into_iter()).is_err());
+        let catalog = browse_files(&root, None, &IgnoredScope::All)?;
+        assert!(catalog.iter().any(|f| f.path == "cache/ignored.tmp"
+            && f.code == '!'
+            && f.index_operation().is_none()));
+        assert!(
+            catalog
+                .iter()
+                .any(|f| f.path == renamed && f.code == '=' && f.index_operation().is_none())
+        );
+        assert!(
+            status(&root)?
+                .files
+                .iter()
+                .any(|f| f.path == "new.txt" && f.code == '?')
+        );
+        let old = browse_files(&root, Some(&base), &IgnoredScope::None)?;
+        assert!(old.iter().any(|f| f.path == path && f.area == Area::Commit));
+        assert!(!old.iter().any(|f| f.path == renamed || f.code == '!'));
+        let subjects =
+            |rows: Vec<PathCommit>| rows.into_iter().map(|row| row.subject).collect::<Vec<_>>();
+        assert_eq!(
+            subjects(path_log(&root, &head, &renamed, false, 0)?),
+            ["rename notes", "add notes"]
+        );
+        assert_eq!(
+            subjects(path_log(&root, &head, dir, true, 1)?),
+            ["add notes"]
+        );
+        assert_eq!(
+            subjects(path_log(&root, &base, dir, true, 0)?),
+            ["add notes"]
+        );
+        assert!(path_log(&root, &head, "new.txt", false, 0)?.is_empty());
         Ok(())
     }
 

@@ -300,6 +300,7 @@ impl Desk {
                         Pane::Branches => self.branches(&mut child, &ctx),
                         Pane::History => self.history_panel(&mut child, &ctx),
                         Pane::Commit => self.inspector(&mut child, &ctx),
+                        Pane::Directories => self.directory_panel(&mut child, &ctx),
                         Pane::Files => self.files(&mut child, &ctx),
                         Pane::Diff => self.diff_panel(&mut child, &ctx),
                         Pane::Output => {

@@ -6,7 +6,10 @@
 mod app;
 mod builtin_diff;
 mod command_history;
+mod desktop;
+mod desktop_apps;
 mod diff;
+mod file_browser;
 mod git;
 mod graph;
 mod history;

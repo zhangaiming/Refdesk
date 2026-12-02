@@ -87,15 +87,21 @@ fn paint_copy_sha_toast(ctx: &egui::Context, toast_id: egui::Id) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FileGroup {
+pub(crate) enum FileGroup {
     Conflict,
+    Ignored,
+    Unchanged,
     Staged,
     Unstaged,
 }
 
 impl FileGroup {
     fn of(file: &Change) -> Self {
-        if file.code == 'U' {
+        if file.code == '!' {
+            Self::Ignored
+        } else if file.code == '=' {
+            Self::Unchanged
+        } else if file.code == 'U' {
             Self::Conflict
         } else if file.area == Area::Staged {
             Self::Staged
@@ -105,19 +111,25 @@ impl FileGroup {
     }
 }
 
-enum FileRow<'a> {
+enum FileRow {
     Group {
         name: &'static str,
         group: FileGroup,
         count: usize,
     },
-    File(&'a Change),
+    File(Change),
 }
 
-impl<'a> FileRow<'a> {
-    fn range_file(&self, area: Area) -> Option<&'a Change> {
+impl FileRow {
+    fn range_file(&self, area: Area) -> Option<&Change> {
         match self {
-            Self::File(file) if file.area == area && file.code != 'U' => Some(file),
+            Self::File(file)
+                if file.area == area
+                    && file.code != 'U'
+                    && (area == Area::Commit || !file.browse_only()) =>
+            {
+                Some(file)
+            }
             _ => None,
         }
     }
@@ -128,12 +140,12 @@ pub(crate) fn file_filter(query: &str) -> impl Fn(&&Change) -> bool + use<> {
     move |file| needle.is_empty() || file.path.to_lowercase().contains(&needle)
 }
 
-fn file_rows<'a>(
-    files: &'a [Change],
+fn file_rows(
+    files: &[Change],
     worktree: bool,
     query: &str,
     collapsed_groups: &[FileGroup],
-) -> Vec<FileRow<'a>> {
+) -> Vec<FileRow> {
     let matches = file_filter(query);
     let mut rows = Vec::with_capacity(files.len() + 2);
     if worktree {
@@ -141,6 +153,8 @@ fn file_rows<'a>(
             ("冲突", FileGroup::Conflict),
             ("已暂存", FileGroup::Staged),
             ("未暂存", FileGroup::Unstaged),
+            ("未修改", FileGroup::Unchanged),
+            ("已忽略", FileGroup::Ignored),
         ] {
             let group_start = rows.len();
             rows.extend(
@@ -148,6 +162,7 @@ fn file_rows<'a>(
                     .iter()
                     .filter(|file| FileGroup::of(file) == group)
                     .filter(&matches)
+                    .cloned()
                     .map(FileRow::File),
             );
             let count = rows.len() - group_start;
@@ -159,9 +174,34 @@ fn file_rows<'a>(
             }
         }
     } else {
-        rows.extend(files.iter().filter(matches).map(FileRow::File));
+        rows.extend(files.iter().filter(matches).cloned().map(FileRow::File));
     }
     rows
+}
+
+pub(crate) struct FileListing {
+    pub files: std::sync::Arc<Vec<Change>>,
+    rows: Vec<FileRow>,
+    directories: HashMap<String, Vec<usize>>,
+}
+impl FileListing {
+    pub fn new(
+        files: std::sync::Arc<Vec<Change>>,
+        worktree: bool,
+        collapsed: &[FileGroup],
+    ) -> Self {
+        let rows = file_rows(&files, worktree, "", collapsed);
+        let mut directories = HashMap::<String, Vec<usize>>::new();
+        for (i, file) in files.iter().enumerate() {
+            let (name, _) = file_name_and_directory(&file.path);
+            directories.entry(name.to_owned()).or_default().push(i);
+        }
+        Self {
+            files,
+            rows,
+            directories,
+        }
+    }
 }
 
 fn selected_index_operation(files: &[Change], selection: &FileSelection) -> Option<Operation> {
@@ -173,14 +213,16 @@ fn selected_index_operation(files: &[Change], selection: &FileSelection) -> Opti
     };
     let paths: BTreeSet<_> = files
         .iter()
-        .filter(|file| file.area == area && selection.paths.contains(&file.path))
+        .filter(|file| {
+            !file.browse_only() && file.area == area && selection.paths.contains(&file.path)
+        })
         .flat_map(Change::index_paths)
         .cloned()
         .collect();
     (!paths.is_empty()).then(|| operation(paths.into_iter().collect()))
 }
 
-fn select_file_range(rows: &[FileRow<'_>], end: usize, area: Area, selection: &mut FileSelection) {
+fn select_file_range(rows: &[FileRow], end: usize, area: Area, selection: &mut FileSelection) {
     let Some(file) = rows[end].range_file(area) else {
         return;
     };
@@ -199,7 +241,7 @@ fn select_file_range(rows: &[FileRow<'_>], end: usize, area: Area, selection: &m
     select_file_rows(&rows[start.min(end)..=start.max(end)], area, selection);
 }
 
-fn select_file_rows(rows: &[FileRow<'_>], area: Area, selection: &mut FileSelection) {
+fn select_file_rows(rows: &[FileRow], area: Area, selection: &mut FileSelection) {
     selection.select_area(area);
     selection.paths = rows
         .iter()
@@ -229,10 +271,10 @@ fn file_name_and_directory(path: &str) -> (&str, &str) {
         .map_or((path, ""), |(directory, name)| (name, directory))
 }
 
-fn file_directory(
+fn file_directory<'a>(
     painter: &egui::Painter,
     directory: &str,
-    same_name_directories: &[&str],
+    same_name_directories: impl Iterator<Item = &'a str>,
     width: f32,
     color: egui::Color32,
 ) -> std::sync::Arc<egui::Galley> {
@@ -244,8 +286,6 @@ fn file_directory(
 
     // A shared tail can hide the directory that distinguishes two files with the same name.
     let shared_tail = same_name_directories
-        .iter()
-        .copied()
         .filter(|other| *other != directory)
         .map(|other| {
             directory
@@ -526,16 +566,175 @@ impl Desk {
         let reveal_conflict = std::mem::take(&mut self.reveal_conflict);
         let colors = theme::palette(ctx);
         let worktree = matches!(self.selection, Selection::Worktree);
+        let options_before = self.browser.options;
+        ui.horizontal_wrapped(|ui| {
+            heading(ui, crate::layout::Pane::Files, "文件", None);
+            ui.toggle_value(&mut self.browser.options.regex, ".*")
+                .on_hover_text("开启正则搜索，关闭后恢复模糊搜索");
+            ui.menu_button("筛选", |ui| {
+                ui.checkbox(&mut self.browser.options.recursive, "包含子目录");
+                ui.separator();
+                ui.add_enabled_ui(worktree, |ui| {
+                    ui.checkbox(&mut self.browser.options.untracked, "未跟踪");
+                    ui.checkbox(&mut self.browser.options.ignored, "已忽略");
+                });
+                ui.checkbox(&mut self.browser.options.unchanged, "未修改");
+                ui.separator();
+                ui.add_enabled_ui(worktree, |ui| {
+                    ui.checkbox(
+                        &mut self.browser.options.respect_ignores,
+                        "搜索时遵循 .gitignore",
+                    );
+                    if ui.button("搜索例外路径…").clicked()
+                        && let Some(root) = &self.active
+                    {
+                        self.browser.exception_draft = Some(
+                            self.settings
+                                .search_ignore_exceptions
+                                .get(root)
+                                .map(|paths| paths.join("\n"))
+                                .unwrap_or_default(),
+                        );
+                        ui.close_menu();
+                    }
+                });
+            });
+            ui.menu_button("排序", |ui| {
+                use crate::file_browser::Sort::*;
+                let fuzzy = self.browser.options.fuzzy_active(&self.file_query);
+                let sort = if fuzzy {
+                    &mut self.browser.options.fuzzy_sort
+                } else {
+                    &mut self.browser.options.sort
+                };
+                for (key, label) in [
+                    (
+                        Grouped,
+                        if fuzzy {
+                            "相关度（按变更分组）"
+                        } else {
+                            "按变更分组"
+                        },
+                    ),
+                    (Path, "路径"),
+                    (Name, "文件名"),
+                    (State, "状态"),
+                ] {
+                    if ui.selectable_value(sort, key, label).clicked() {
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        if let Some(draft) = &mut self.browser.exception_draft {
+            let mut open = true;
+            let mut save = false;
+            egui::Window::new("搜索例外路径")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("每行一个仓库相对路径。目录包含其子目录。");
+                    ui.add(
+                        egui::TextEdit::multiline(draft)
+                            .hint_text("例如：Library/Reports")
+                            .desired_rows(5),
+                    );
+                    match crate::git::exception_paths(draft.lines()) {
+                        Ok(paths) => {
+                            if ui.button("保存").clicked()
+                                && let Some(root) = &self.active
+                            {
+                                if paths.is_empty() {
+                                    self.settings.search_ignore_exceptions.remove(root);
+                                } else {
+                                    self.settings
+                                        .search_ignore_exceptions
+                                        .insert(root.clone(), paths);
+                                }
+                                save = true;
+                            }
+                        }
+                        Err(err) => {
+                            ui.colored_label(colors.removed.foreground, err.to_string());
+                        }
+                    }
+                });
+            if save || !open {
+                self.browser.exception_draft = None;
+            }
+            if save {
+                self.save();
+            }
+        }
+        if self.browser.options != options_before {
+            self.settings.file_view = self.browser.options;
+            self.save();
+        }
+        if !self.browser.folder.is_empty() {
+            let scope = ui
+                .button(format!("{}  ×", self.browser.folder))
+                .on_hover_text("清除目录范围");
+            if scope.clicked() {
+                self.browser.folder.clear();
+            }
+            scope.context_menu(|ui| {
+                if ui.button("查看历史").clicked() {
+                    self.show_path_log(ctx, self.browser.folder.clone(), true);
+                    ui.close_menu();
+                }
+            });
+        }
+        let query_changed = ui
+            .add(
+                filter_field(
+                    &mut self.file_query,
+                    RichText::new(if self.browser.options.regex {
+                        "正则表达式…"
+                    } else {
+                        "模糊搜索…"
+                    })
+                    .color(colors.subtle),
+                )
+                .desired_width(f32::INFINITY),
+            )
+            .changed();
+        let expanded = !self.file_query.trim().is_empty()
+            || self.browser.options.unchanged
+            || (worktree && self.browser.options.ignored);
+        self.prepare_browser(ctx, expanded);
+        if expanded {
+            self.browser.progress(ui);
+        }
+        let collapsed_groups_id = ui
+            .id()
+            .with(("collapsed-file-groups", !self.file_query.trim().is_empty()));
+        if reveal_conflict {
+            ctx.data_mut(|data| {
+                data.get_temp_mut_or_default::<Vec<FileGroup>>(collapsed_groups_id)
+                    .retain(|group| *group != FileGroup::Conflict);
+            });
+        }
+        let collapsed_groups = ctx
+            .data(|data| data.get_temp::<Vec<FileGroup>>(collapsed_groups_id))
+            .unwrap_or_default();
+        if query_changed || self.browser.options != options_before {
+            self.file_selection.clear();
+        }
+        self.reset_file_scroll |= query_changed || reveal_conflict;
+        let Some(result) = self.file_search(ctx, collapsed_groups.clone()) else {
+            if self.active.is_some() {
+                ui.spinner();
+            }
+            return;
+        };
+        let listing = &result.listing;
+        let files = listing.files.as_slice();
         let state = self.active.as_ref().and_then(|root| self.repos.get(root));
         let status_busy =
             state.is_some_and(|state| state.status_busy && state.rebase_message.is_none());
-        let count = if worktree {
-            state.map_or(0, |state| state.changes().len())
-        } else {
-            self.details
-                .as_ref()
-                .map_or(0, |details| details.files.len())
-        };
+        let mut log_path = None;
+        let mut desktop_action = None;
+        let mut app_action = None;
+        let mut folder_choice = None;
         let can_update_index = self
             .active
             .as_ref()
@@ -546,16 +745,11 @@ impl Desk {
         let mut open = None;
         let mut index_operation = None;
         let mut select_all = None;
-        let files = if worktree {
-            state.map(|state| state.changes()).unwrap_or_default()
-        } else {
-            self.details
-                .as_ref()
-                .map(|details| details.files.as_slice())
-                .unwrap_or_default()
-        };
+        let listing_changed = self.browser.rendered_request != self.browser.search_request;
+        self.browser.rendered_request = self.browser.search_request;
         let selection = &mut self.file_selection;
-        if let Some(area) = selection.area
+        if listing_changed
+            && let Some(area) = selection.area
             && !selection.paths.is_empty()
         {
             let available: BTreeSet<_> = files
@@ -568,44 +762,29 @@ impl Desk {
                 .retain(|path| available.contains(path.as_str()));
         }
         ui.horizontal(|ui| {
-            heading(ui, crate::layout::Pane::Files, "文件", Some(count));
+            ui.small(format!("{} 项", files.len()));
             if worktree && status_busy {
                 ui.spinner();
             }
-            let selected_count = selection.paths.len();
-            if selected_count > 1 {
-                ui.colored_label(colors.muted, format!("已选 {selected_count} 项"));
+            if selection.paths.len() > 1 {
+                ui.colored_label(colors.muted, format!("已选 {} 项", selection.paths.len()));
             }
         });
-        let query_changed = ui
-            .add(
-                filter_field(
-                    &mut self.file_query,
-                    RichText::new("筛选文件…").color(colors.subtle),
-                )
-                .desired_width(f32::INFINITY),
-            )
-            .changed();
-        if query_changed {
-            selection.clear();
-        }
         let reset_scroll = std::mem::take(&mut self.reset_file_scroll) || query_changed;
         if worktree && let Some(error) = state.and_then(|state| state.status_error.as_ref()) {
             ui.colored_label(colors.removed.foreground, error);
         }
-        let collapsed_groups_id = ui.id().with("collapsed-file-groups");
-        if reveal_conflict {
-            ctx.data_mut(|data| {
-                data.get_temp_mut_or_default::<Vec<FileGroup>>(collapsed_groups_id)
-                    .retain(|group| *group != FileGroup::Conflict);
-            });
-        }
-        let collapsed_groups = ctx
-            .data(|data| data.get_temp::<Vec<FileGroup>>(collapsed_groups_id))
-            .unwrap_or_default();
-        let entries = file_rows(files, worktree, &self.file_query, &collapsed_groups);
-        if entries.is_empty() {
-            if !files.is_empty() {
+        let entries = listing.rows.as_slice();
+        if let Some(error) = result.error.as_deref() {
+            ui.colored_label(
+                colors.removed.foreground,
+                format!("无效的正则表达式：{error}"),
+            );
+        } else if entries.is_empty() {
+            if !self.file_query.is_empty()
+                || !self.browser.folder.is_empty()
+                || self.browser.options != Default::default()
+            {
                 ui.label(
                     RichText::new("未找到匹配的文件")
                         .color(colors.muted)
@@ -622,11 +801,6 @@ impl Desk {
                     .small(),
                 );
             }
-        }
-        let mut directories_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
-        for file in files {
-            let (name, directory) = file_name_and_directory(&file.path);
-            directories_by_name.entry(name).or_default().push(directory);
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -646,7 +820,7 @@ impl Desk {
                         let painter = ui.painter();
                         let right = rect.right() - FILE_RIGHT_INSET;
                         let baseline = rect.center().y + baseline_offset;
-                        let file = match entries[index] {
+                        let file = match &entries[index] {
                             FileRow::Group { name, group, count } => {
                                 let response = ui
                                     .interact(rect, collapsed_groups_id.with(name), Sense::click())
@@ -658,7 +832,7 @@ impl Desk {
                                         name,
                                     )
                                 });
-                                let collapsed = collapsed_groups.contains(&group);
+                                let collapsed = collapsed_groups.contains(group);
                                 if response.clicked() {
                                     ctx.data_mut(|data| {
                                         let groups = data
@@ -666,9 +840,9 @@ impl Desk {
                                                 collapsed_groups_id,
                                             );
                                         if collapsed {
-                                            groups.retain(|entry| *entry != group);
+                                            groups.retain(|entry| entry != group);
                                         } else {
-                                            groups.push(group);
+                                            groups.push(*group);
                                         }
                                     });
                                     ctx.request_repaint();
@@ -687,7 +861,7 @@ impl Desk {
                                     colors.muted,
                                 );
                                 let title = painter.layout_no_wrap(
-                                    name.to_owned(),
+                                    (*name).to_owned(),
                                     FontId::proportional(11.0),
                                     colors.muted,
                                 );
@@ -750,6 +924,7 @@ impl Desk {
                             );
                         }
                         let color = match file.code {
+                            '=' | '!' => colors.muted,
                             'A' | '?' => colors.added.foreground,
                             'D' => colors.removed.foreground,
                             'U' => colors.warning,
@@ -765,6 +940,15 @@ impl Desk {
                         } else {
                             short.to_owned()
                         };
+                        let label = if worktree
+                            && self.browser.options.active_sort(&self.file_query)
+                                != crate::file_browser::Sort::Grouped
+                            && area == Area::Staged
+                        {
+                            format!("{label} · 已暂存")
+                        } else {
+                            label
+                        };
                         let name_x = rect.left() + FILE_NAME_INSET;
                         let mut name_width = (right - name_x).max(0.0);
                         if !directory.is_empty() {
@@ -778,7 +962,9 @@ impl Desk {
                             let directory_galley = file_directory(
                                 painter,
                                 directory,
-                                &directories_by_name[short],
+                                listing.directories[short]
+                                    .iter()
+                                    .map(|i| file_name_and_directory(&files[*i].path).1),
                                 directory_width,
                                 colors.subtle,
                             );
@@ -790,6 +976,22 @@ impl Desk {
                                 directory_galley,
                                 colors.subtle,
                             );
+                            let target = Rect::from_min_max(
+                                egui::pos2(right - directory_size, rect.top()),
+                                egui::pos2(right, rect.bottom()),
+                            );
+                            let directory_response = ui
+                                .interact(target, row_id.with("directory"), Sense::click())
+                                .on_hover_text(directory);
+                            if directory_response.clicked() {
+                                folder_choice = Some(directory.to_owned());
+                            }
+                            directory_response.context_menu(|ui| {
+                                if ui.button("查看历史").clicked() {
+                                    log_path = Some((directory.to_owned(), true));
+                                    ui.close_menu();
+                                }
+                            });
                             name_width = text_width - directory_size;
                         }
                         let name =
@@ -801,7 +1003,7 @@ impl Desk {
                             let extend_range = can_extend && modifiers.shift;
                             let toggle_selection = modifiers.command;
                             if extend_range {
-                                select_file_range(&entries, index, area, selection);
+                                select_file_range(entries, index, area, selection);
                                 chosen = Some(file.clone());
                             } else if toggle_selection {
                                 selection.select_area(area);
@@ -824,12 +1026,107 @@ impl Desk {
                             ctx.request_repaint();
                         }
                         response.context_menu(|ui| {
+                            if let Some(root) = &self.active {
+                                let path = root.join(&file.path);
+                                if ui
+                                    .add_enabled(path.is_file(), egui::Button::new("打开"))
+                                    .on_hover_text("用默认应用打开工作树中的文件")
+                                    .on_disabled_hover_text("工作树中没有此文件")
+                                    .clicked()
+                                {
+                                    desktop_action =
+                                        Some((crate::desktop::Action::Open, path.clone()));
+                                    ui.close_menu();
+                                }
+                                let target = crate::desktop::manager_target(&path);
+                                let exists = path.is_file();
+                                let apps = crate::desktop_apps::installed();
+                                if exists
+                                    && let Some(app) = crate::desktop_apps::preferred(&path)
+                                        .and_then(|preferred| {
+                                            apps.iter().find(|app| app.app == preferred)
+                                        })
+                                    && ui.button(format!("用 {} 打开", app.app.name())).clicked()
+                                {
+                                    app_action = Some((app, path.clone()));
+                                    ui.close_menu();
+                                }
+                                ui.menu_button("打开方式", |ui| {
+                                    for app in apps {
+                                        let available = if app.app.is_terminal() {
+                                            path.parent().is_some_and(|parent| parent.is_dir())
+                                        } else {
+                                            exists
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                available,
+                                                egui::Button::new(app.app.name()),
+                                            )
+                                            .clicked()
+                                        {
+                                            app_action = Some((app, path.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(exists, egui::Button::new("默认应用"))
+                                        .clicked()
+                                    {
+                                        desktop_action =
+                                            Some((crate::desktop::Action::Open, path.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            target.is_some(),
+                                            egui::Button::new("文件管理器"),
+                                        )
+                                        .clicked()
+                                        && let Some((action, target)) = target
+                                    {
+                                        desktop_action = Some((action, target.to_owned()));
+                                        ui.close_menu();
+                                    }
+                                });
+                                if ui
+                                    .add_enabled(
+                                        target.is_some(),
+                                        egui::Button::new("打开文件管理器"),
+                                    )
+                                    .on_hover_text("在文件管理器中定位工作树路径")
+                                    .on_disabled_hover_text("工作树中没有此路径或其父目录")
+                                    .clicked()
+                                    && let Some((action, target)) = target
+                                {
+                                    desktop_action = Some((action, target.to_owned()));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                            }
                             if can_extend && ui.button(file_select_all_label(area)).clicked() {
                                 selection.select_area(area);
                                 selection.anchor = Some(file.path.clone());
                                 select_all = Some(area);
                                 response.request_focus();
                                 ui.close_menu();
+                            }
+                            if ui.button("查看历史").clicked() {
+                                log_path = Some((file.path.clone(), false));
+                                ui.close_menu();
+                            }
+                            if !directory.is_empty() {
+                                ui.menu_button(format!("目录 · {directory}"), |ui| {
+                                    if ui.button("仅显示此目录").clicked() {
+                                        folder_choice = Some(directory.to_owned());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("查看历史").clicked() {
+                                        log_path = Some((directory.to_owned(), true));
+                                        ui.close_menu();
+                                    }
+                                });
                             }
                             if ui.button("复制路径").clicked() {
                                 ui.ctx().copy_text(file.path.clone());
@@ -844,7 +1141,7 @@ impl Desk {
                                 open = Some(file.path.clone());
                                 ui.close_menu();
                             }
-                            if worktree && file.area != Area::Commit {
+                            if worktree && file.area != Area::Commit && !file.browse_only() {
                                 let batch = selection.area == Some(area)
                                     && selection.paths.len() > 1
                                     && selection.paths.contains(&file.path);
@@ -894,8 +1191,24 @@ impl Desk {
                 });
         });
         if let Some(area) = select_all {
-            select_file_rows(&entries, area, selection);
+            select_file_rows(entries, area, selection);
             ctx.request_repaint();
+        }
+        if let Some((app, path)) = app_action
+            && let Err(error) = app.launch(&path)
+        {
+            self.tell(format!("无法打开 {}：{error:#}", path.display()), true);
+        }
+        if let Some((action, path)) = desktop_action
+            && let Err(error) = action.run(&path)
+        {
+            self.tell(format!("无法打开 {}：{error}", path.display()), true);
+        }
+        if let Some(folder) = folder_choice {
+            self.browser.folder = folder;
+        }
+        if let Some((path, dir)) = log_path {
+            self.show_path_log(ctx, path, dir);
         }
         if let Some(file) = chosen {
             let tool = external
@@ -1089,7 +1402,7 @@ mod tests {
         let [FileRow::File(file)] = rows.as_slice() else {
             panic!("expected one matching file");
         };
-        assert!(std::ptr::eq(*file, &files[0]));
+        assert_eq!(file, &files[0]);
         assert_eq!(file_rows(&files, false, "SAMPLE NOTES", &[]).len(), 2);
         assert_eq!(file_rows(&files, false, "  ", &[]).len(), 2);
         assert!(file_rows(&files, false, "missing", &[]).is_empty());

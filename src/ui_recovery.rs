@@ -273,11 +273,21 @@ impl Desk {
             return;
         };
         self.choose_worktree();
-        if !crate::ui_inspector::file_filter(&self.file_query)(&&file) {
+        if !crate::file_browser::FileQuery::new(&self.file_query, self.browser.options)
+            .is_ok_and(|mut q| q.score(&file.path).is_some())
+        {
             self.file_query.clear();
         }
         self.file_selection.select_single(&file);
         self.reveal_pane(crate::layout::Pane::Files);
+        self.browser.folder = if self.browser.options.recursive {
+            String::new()
+        } else {
+            file.path
+                .rsplit_once('/')
+                .map_or("", |(parent, _)| parent)
+                .to_owned()
+        };
         self.reveal_conflict = true;
         self.choose_file(ctx, file);
     }

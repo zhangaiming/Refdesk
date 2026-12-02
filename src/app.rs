@@ -32,6 +32,10 @@ enum Work<'a> {
 }
 
 enum Event {
+    FileIndex(u64, Arc<crate::file_browser::Paths>),
+    FileSearch(u64, Option<crate::file_browser::SearchResult>),
+    FileCatalog(u64, Outcome<Vec<Change>>),
+    PathLog(u64, Outcome<(Option<String>, Vec<git::PathCommit>)>),
     Added(Outcome<Vec<PathBuf>>, bool),
     History(PathBuf, u64, Result<Option<HistoryView>>),
     HistorySearch(u64, u64, Outcome<SearchResult>),
@@ -462,6 +466,7 @@ pub(crate) struct Desk {
     pub search: String,
     pub branch_query: String,
     pub file_query: String,
+    pub browser: crate::file_browser::Browser,
     pub reset_file_scroll: bool,
     pub reveal_conflict: bool,
     pub search_row: Option<usize>,
@@ -581,6 +586,10 @@ impl Desk {
             .unwrap_or_default();
         let theme = &themes[active_theme];
         theme.apply(ctx);
+        let browser = crate::file_browser::Browser {
+            options: settings.file_view,
+            ..Default::default()
+        };
         let mut desk = Self {
             #[cfg(windows)]
             window_chrome: crate::window_chrome::WindowChrome::install(creation, theme),
@@ -605,6 +614,7 @@ impl Desk {
             search: String::new(),
             branch_query: String::new(),
             file_query: String::new(),
+            browser,
             reset_file_scroll: false,
             reveal_conflict: false,
             search_row: None,
@@ -870,6 +880,7 @@ impl Desk {
         self.search.clear();
         self.branch_query.clear();
         self.file_query.clear();
+        self.browser.reset();
         self.file_selection.clear();
         self.cancel_history_search();
         self.search_row = None;
@@ -923,6 +934,7 @@ impl Desk {
             }
             self.cancel_history_search();
             self.active = None;
+            self.browser.reset();
             self.presentation = None;
             self.restore_active = None;
             self.settings.active = None;
@@ -1550,7 +1562,216 @@ impl Desk {
         );
     }
 
+    pub(crate) fn browse_context(&self) -> (Option<&str>, u64) {
+        match &self.selection {
+            Selection::Worktree => (
+                None,
+                self.state()
+                    .and_then(|s| s.visible_status_request)
+                    .unwrap_or(0),
+            ),
+            Selection::Commit { right, .. } => (Some(&right.id), self.details_request),
+        }
+    }
+
+    pub(crate) fn prepare_browser(&mut self, ctx: &egui::Context, expanded: bool) {
+        let Some(root) = self.active.clone() else {
+            return;
+        };
+        let (revision, generation) = self.browse_context();
+        let revision = revision.map(str::to_owned);
+        if self.browser.source.as_ref() != Some(&(revision.clone(), generation)) {
+            if self
+                .browser
+                .source
+                .as_ref()
+                .is_none_or(|(old, _)| old != &revision)
+            {
+                self.browser.catalog = None;
+            }
+            self.browser.source = Some((revision.clone(), generation));
+            self.browser.request = 0;
+            self.browser.invalidate();
+        }
+        let exceptions = self.settings.search_ignore_exceptions.get(&root);
+        let searching = !self.file_query.trim().is_empty();
+        let scope = if revision.is_some() {
+            git::IgnoredScope::None
+        } else if searching && self.browser.options.respect_ignores {
+            match exceptions {
+                Some(paths) if !paths.is_empty() => git::IgnoredScope::Paths(paths.clone()),
+                _ => git::IgnoredScope::None,
+            }
+        } else if searching || self.browser.options.ignored {
+            git::IgnoredScope::All
+        } else {
+            git::IgnoredScope::None
+        };
+        if scope != self.browser.ignored_scope {
+            self.browser.ignored_scope = scope;
+            self.browser.catalog = None;
+            self.browser.request = 0;
+            self.browser.invalidate();
+        }
+        if expanded && self.browser.request == 0 {
+            let ignored = self.browser.ignored_scope.clone();
+            let request = self.next();
+            self.browser.request = request;
+            self.submit(
+                ctx,
+                Work::Latest(ReadKind::FileCatalog, &root.clone(), request),
+                move || {
+                    Event::FileCatalog(
+                        request,
+                        readable(git::browse_files(&root, revision.as_deref(), &ignored)),
+                    )
+                },
+            );
+        }
+        if self.browser.paths.is_none()
+            && self.browser.index_request == 0
+            && (matches!(self.selection, Selection::Worktree) || self.details.is_some())
+        {
+            let changes = match &self.selection {
+                Selection::Worktree => self.state().map(Repository::changes).unwrap_or_default(),
+                Selection::Commit { .. } => self
+                    .details
+                    .as_ref()
+                    .map(|d| d.files.as_slice())
+                    .unwrap_or_default(),
+            };
+            let changes = changes.to_vec();
+            let extras = self
+                .browser
+                .catalog
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .cloned();
+            let request = self.next();
+            self.browser.index_request = request;
+            let root = self.active.as_ref().unwrap();
+            self.submit(
+                ctx,
+                Work::Latest(ReadKind::FileIndex, root, request),
+                move || {
+                    Event::FileIndex(
+                        request,
+                        Arc::new(crate::file_browser::Paths::new(
+                            &changes,
+                            extras.as_deref().map(Vec::as_slice).unwrap_or_default(),
+                        )),
+                    )
+                },
+            );
+        }
+    }
+
+    pub(crate) fn file_search(
+        &mut self,
+        ctx: &egui::Context,
+        collapsed: Vec<crate::ui_inspector::FileGroup>,
+    ) -> Option<Arc<crate::file_browser::SearchResult>> {
+        let paths = self.browser.paths.clone()?;
+        let grouped = matches!(self.selection, Selection::Worktree)
+            && self.browser.options.active_sort(&self.file_query)
+                == crate::file_browser::Sort::Grouped;
+        let key = crate::file_browser::SearchKey {
+            query: self.file_query.clone(),
+            folder: self.browser.folder.clone(),
+            options: self.browser.options,
+            grouped,
+            collapsed: if grouped { collapsed } else { Vec::new() },
+        };
+        if self.browser.search_key.as_ref() == Some(&key) {
+            return self.browser.result.clone();
+        }
+        let request = self.next();
+        self.browser.search_request = request;
+        self.browser.search_key = Some(key.clone());
+        self.browser.search_token = Arc::new(());
+        let token = Arc::downgrade(&self.browser.search_token);
+        let previous = self.browser.result.take();
+        self.submit(
+            ctx,
+            Work::Latest(ReadKind::FileSearch, self.active.as_ref()?, request),
+            move || {
+                drop(previous);
+                Event::FileSearch(request, key.search(&paths, || token.strong_count() == 0))
+            },
+        );
+        None
+    }
+
+    pub(crate) fn show_path_log(&mut self, ctx: &egui::Context, path: String, directory: bool) {
+        let revision = match &self.selection {
+            Selection::Commit { right, .. } => Some(right.id.clone()),
+            Selection::Worktree => None,
+        };
+        self.browser.log = Some(crate::file_browser::PathLog::new(path, directory, revision));
+        self.more_path_log(ctx);
+    }
+
+    pub(crate) fn more_path_log(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.active.clone() else {
+            return;
+        };
+        let request = self.next();
+        let Some(log) = &mut self.browser.log else {
+            return;
+        };
+        let revision = log.revision.clone();
+        log.request = request;
+        log.busy = true;
+        let path = log.path.clone();
+        let directory = log.directory;
+        let skip = log.rows.len();
+        self.submit(
+            ctx,
+            Work::Latest(ReadKind::PathLog, &root.clone(), request),
+            move || {
+                Event::PathLog(
+                    request,
+                    readable((|| {
+                        let revision = match revision {
+                            Some(id) => Some(id),
+                            None => git::path_log_head(&root)?,
+                        };
+                        let rows = if let Some(id) = &revision {
+                            git::path_log(&root, id, &path, directory, skip)?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((revision, rows))
+                    })()),
+                )
+            },
+        );
+    }
+
+    fn select_first_browse_file(&mut self, ctx: &egui::Context) {
+        if !self.browser.select_first
+            || self.details.is_none()
+            || !matches!(self.selection, Selection::Commit { .. })
+        {
+            return;
+        }
+        let expanded = !self.file_query.trim().is_empty() || self.browser.options.unchanged;
+        self.prepare_browser(ctx, expanded);
+        if expanded && self.browser.catalog.is_none() {
+            return;
+        }
+        let Some(result) = self.file_search(ctx, Vec::new()) else {
+            return;
+        };
+        self.browser.select_first = false;
+        if let Some(file) = result.listing.files.first().cloned() {
+            self.file_selection.select_single(&file);
+            self.choose_file(ctx, file);
+        }
+    }
+
     pub fn choose_file(&mut self, ctx: &egui::Context, file: Change) {
+        self.browser.select_first = false;
         self.force_text = false;
         let head = self
             .state()
@@ -1590,6 +1811,7 @@ impl Desk {
             Some(next) if moved_to.is_some() || head_changed || next != file => {
                 self.choose_file(ctx, next.clone());
             }
+            None if file.browse_only() => {} // The full catalog confirms these paths after status refresh.
             None => self.clear_diff(),
             Some(_) => {}
         }
@@ -1811,6 +2033,7 @@ impl Desk {
         else {
             return;
         };
+        self.browser.invalidate();
         state.rebase_message = None;
         self.operations.remove(path);
         let active = self.active.as_deref() == Some(path);
@@ -2061,6 +2284,45 @@ impl Desk {
         }
         while let Ok(event) = self.inbox.try_recv() {
             match event {
+                Event::FileIndex(request, paths) => {
+                    if request == self.browser.index_request {
+                        self.browser.paths = Some(paths);
+                        self.select_first_browse_file(ctx);
+                    }
+                }
+                Event::FileSearch(request, result) => {
+                    if request == self.browser.search_request {
+                        self.browser.result = result.map(Arc::new);
+                        self.select_first_browse_file(ctx);
+                    }
+                }
+                Event::FileCatalog(request, result) => {
+                    if request == self.browser.request {
+                        if let Some(file) = self.file.as_ref().filter(|f| f.browse_only())
+                            && matches!(self.selection, Selection::Worktree)
+                            && result.as_ref().is_ok_and(|rows| {
+                                !rows
+                                    .iter()
+                                    .any(|f| f.code == file.code && f.path == file.path)
+                            })
+                        {
+                            self.clear_diff();
+                        }
+                        self.browser.catalog = Some(result.map(Arc::new));
+                        self.browser.invalidate();
+                        self.select_first_browse_file(ctx);
+                    }
+                }
+                Event::PathLog(request, result) => {
+                    if let Some(log) = self
+                        .browser
+                        .log
+                        .as_mut()
+                        .filter(|log| log.request == request)
+                    {
+                        log.finish(result);
+                    }
+                }
                 Event::Added(result, activate) => match result {
                     Ok(mut paths) => {
                         let rows = self.repository_rows();
@@ -2302,19 +2564,13 @@ impl Desk {
                     }
                     self.selection = selection;
                     self.details_busy = false;
+                    self.browser.invalidate();
                     match result {
                         Ok(details) => {
-                            let first = details
-                                .files
-                                .iter()
-                                .find(crate::ui_inspector::file_filter(&self.file_query))
-                                .cloned();
                             self.details = Some(details);
                             self.reset_file_scroll = true;
-                            if let Some(file) = first {
-                                self.file_selection.select_single(&file);
-                                self.choose_file(ctx, file);
-                            }
+                            self.browser.select_first = true;
+                            self.select_first_browse_file(ctx);
                         }
                         Err(error) => {
                             tracing::warn!(kind = "details", worktree, request, "read_failed");
@@ -2357,6 +2613,9 @@ impl Desk {
                     self.finish_operation(ctx, &path, request, operation, result);
                 }
                 Event::OperationReadback(path, request, result) => {
+                    if self.active.as_ref() == Some(&path) {
+                        self.browser.invalidate();
+                    }
                     self.finish_operation_readback(ctx, &path, request, result);
                 }
                 Event::External(result) => match result {

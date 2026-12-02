@@ -73,6 +73,8 @@ pub struct Settings {
     pub prefetch_history: bool,
     pub branch_selection: BTreeMap<PathBuf, git::HistoryScope>,
     pub theme: String,
+    pub(crate) search_ignore_exceptions: BTreeMap<PathBuf, Vec<String>>,
+    pub(crate) file_view: crate::file_browser::Options,
 }
 
 impl Default for Settings {
@@ -86,6 +88,8 @@ impl Default for Settings {
             prefetch_history: true,
             branch_selection: BTreeMap::new(),
             theme: DEFAULT_THEME_ID.into(),
+            search_ignore_exceptions: Default::default(),
+            file_view: Default::default(),
         }
     }
 }

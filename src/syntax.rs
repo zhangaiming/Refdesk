@@ -35,7 +35,12 @@ impl Highlight {
     }
 }
 
-pub(crate) fn highlight(path: &Path, text: &str, canceled: impl Fn() -> bool) -> Option<Highlight> {
+fn syntax_for(
+    path: &Path,
+) -> Option<(
+    &'static SyntaxSet,
+    &'static syntect::parsing::SyntaxReference,
+)> {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
     let name = path.file_name()?.to_str()?;
     let extension = path.extension().and_then(|value| value.to_str());
@@ -43,6 +48,20 @@ pub(crate) fn highlight(path: &Path, text: &str, canceled: impl Fn() -> bool) ->
     let syntax = syntaxes
         .find_syntax_by_extension(name)
         .or_else(|| syntaxes.find_syntax_by_extension(extension?))?;
+    Some((syntaxes, syntax))
+}
+
+pub(crate) fn is_code(path: &Path) -> bool {
+    syntax_for(path).is_some_and(|(_, syntax)| {
+        let scope = syntax.scope.to_string();
+        scope.starts_with("source.")
+            || scope.starts_with("text.html")
+            || scope.starts_with("text.xml")
+    })
+}
+
+pub(crate) fn highlight(path: &Path, text: &str, canceled: impl Fn() -> bool) -> Option<Highlight> {
+    let (syntaxes, syntax) = syntax_for(path)?;
     if syntax.scope == Scope::new("text.plain").expect("valid syntax scope") {
         return None;
     }

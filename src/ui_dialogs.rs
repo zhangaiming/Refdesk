@@ -11,7 +11,7 @@ use eframe::egui::{
     emath::GuiRounding, pos2,
 };
 
-fn dialog_window(ctx: &egui::Context, title: &str) -> egui::Window<'static> {
+pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> egui::Window<'static> {
     egui::Window::new(title)
         .title_bar(false)
         .frame(dialog_frame(ctx))
@@ -57,7 +57,7 @@ fn dialog_title(ui: &mut egui::Ui, title: &str, focused: bool) -> bool {
     closed
 }
 
-fn show_dialog(
+pub(crate) fn show_dialog(
     window: egui::Window<'_>,
     ctx: &egui::Context,
     title: &str,

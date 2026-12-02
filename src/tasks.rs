@@ -9,6 +9,10 @@ type Task = Box<dyn FnOnce() + Send>;
 pub enum ReadKind {
     History,
     HistorySearch,
+    FileCatalog,
+    FileIndex,
+    FileSearch,
+    PathLog,
     Status,
     OperationReadback,
     Details,
@@ -20,6 +24,10 @@ impl ReadKind {
         match self {
             Self::History => "history",
             Self::HistorySearch => "history_search",
+            Self::FileIndex => "file_index",
+            Self::FileSearch => "file_search",
+            Self::FileCatalog => "file_catalog",
+            Self::PathLog => "path_log",
             Self::Status => "status",
             Self::OperationReadback => "operation_readback",
             Self::Details => "details",

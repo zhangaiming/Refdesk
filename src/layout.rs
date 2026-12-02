@@ -9,17 +9,19 @@ pub enum Pane {
     History,
     Commit,
     Files,
+    Directories,
     Diff,
     Output,
 }
 
 impl Pane {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Repositories,
         Self::Branches,
         Self::History,
         Self::Commit,
         Self::Files,
+        Self::Directories,
         Self::Diff,
         Self::Output,
     ];
@@ -29,6 +31,7 @@ impl Pane {
             Self::Branches => "分支",
             Self::History => "提交图",
             Self::Commit => "提交",
+            Self::Directories => "目录树",
             Self::Files => "文件",
             Self::Diff => "差异",
             Self::Output => "输出",
@@ -163,7 +166,16 @@ impl WorkspaceLayout {
         use Pane::*;
         let pane = Node::Pane;
         let split = Node::split;
-        let nav = split(false, 0.35, pane(Repositories), pane(Branches));
+        let nav = if worktree {
+            split(
+                false,
+                0.55,
+                split(false, 0.45, pane(Repositories), pane(Branches)),
+                pane(Directories),
+            )
+        } else {
+            split(false, 0.35, pane(Repositories), pane(Branches))
+        };
         let body = if worktree {
             split(
                 false,

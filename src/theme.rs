@@ -45,25 +45,8 @@ pub(crate) fn install_examples(directory: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn open_directory(directory: &Path) -> anyhow::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-
     fs::create_dir_all(directory)?;
-    let absolute = std::path::absolute(directory)?;
-    let path: Vec<_> = absolute.as_os_str().encode_wide().chain([0]).collect();
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            null(),
-            path.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    anyhow::ensure!(result as isize > 32, "Windows 返回错误 {}", result as isize);
-    Ok(())
+    crate::desktop::Action::Open.run(directory)
 }
 
 #[derive(Deserialize)]
