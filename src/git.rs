@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
@@ -210,6 +210,18 @@ impl Change {
         matches!(self.code, '=' | '!')
     }
 
+    pub(crate) fn can_discard_unstaged(&self) -> bool {
+        self.area == Area::Unstaged && matches!(self.code, 'M' | 'D' | 'T') && !self.is_gitlink()
+    }
+
+    pub(crate) fn can_move_to_trash(&self) -> bool {
+        self.area == Area::Unstaged && self.code == '?' && !self.path.ends_with('/')
+    }
+
+    pub(crate) fn can_discard(&self) -> bool {
+        self.can_discard_unstaged() || self.can_move_to_trash()
+    }
+
     pub fn is_gitlink(&self) -> bool {
         self.left_gitlink || self.right_gitlink
     }
@@ -318,8 +330,9 @@ impl Status {
                 paths.remove(old_path);
             }
         }
-        self.files
-            .retain(|file| !discardable(file) || !paths.contains(&file.path));
+        self.files.retain(|file| {
+            !(discardable(file) || file.can_move_to_trash()) || !paths.contains(&file.path)
+        });
     }
 
     fn sort_files(&mut self) {
@@ -1658,6 +1671,10 @@ pub enum Operation {
     Unstage(Vec<String>),
     StageAll,
     DiscardUnstaged,
+    DiscardFiles {
+        tracked: Vec<String>,
+        untracked: Vec<String>,
+    },
     Commit(String),
     Switch(String),
     CheckoutRemote {
@@ -1911,14 +1928,22 @@ impl Operation {
             };
         }
         let (immediate, readback, refresh) = match self {
-            Self::DiscardUnstaged => {
-                let paths = cached_status
-                    .into_iter()
-                    .flat_map(|status| &status.files)
-                    .filter(|file| discardable(file))
-                    .take(MAX_TARGETED_PATHS + 1)
-                    .map(|file| file.path.clone())
-                    .collect::<BTreeSet<_>>();
+            Self::DiscardUnstaged | Self::DiscardFiles { .. } => {
+                let paths = match self {
+                    Self::DiscardFiles { tracked, untracked }
+                        if tracked.len() + untracked.len() <= MAX_TARGETED_PATHS =>
+                    {
+                        tracked.iter().chain(untracked).cloned().collect()
+                    }
+                    Self::DiscardFiles { .. } => BTreeSet::new(),
+                    _ => cached_status
+                        .into_iter()
+                        .flat_map(|status| &status.files)
+                        .filter(|file| discardable(file))
+                        .take(MAX_TARGETED_PATHS + 1)
+                        .map(|file| file.path.clone())
+                        .collect(),
+                };
                 let readback = (!paths.is_empty() && paths.len() <= MAX_TARGETED_PATHS)
                     .then_some(TargetedRead::Discard(paths));
                 (ImmediateChange::None, readback, RefreshScope::STATUS)
@@ -1975,7 +2000,7 @@ impl Operation {
     pub(crate) fn refresh_after_failure(&self) -> RefreshScope {
         if matches!(self, Self::Recover { .. } | Self::Pull { .. }) {
             RefreshScope::BOTH
-        } else if self.requires_idle_worktree() {
+        } else if self.requires_idle_worktree() || matches!(self, Self::DiscardFiles { .. }) {
             RefreshScope::STATUS
         } else {
             RefreshScope::default()
@@ -2003,7 +2028,7 @@ impl Operation {
             Self::Stage(_) => "stage",
             Self::Unstage(_) => "unstage",
             Self::StageAll => "stage_all",
-            Self::DiscardUnstaged => "discard_unstaged",
+            Self::DiscardUnstaged | Self::DiscardFiles { .. } => "discard_unstaged",
             Self::Commit(_) => "commit",
             Self::Switch(_) => "switch",
             Self::CheckoutRemote { .. } => "checkout_remote",
@@ -2055,14 +2080,9 @@ impl Operation {
         let parent_number;
         let upstream_option;
         let push_refspec;
-        let mut index_input = None;
+        let mut pathspec_input = None;
         let args = match self {
             Self::Stage(paths) | Self::Unstage(paths) => {
-                ensure!(!paths.is_empty(), "没有选中的文件");
-                for path in paths {
-                    safe_relative(path)?;
-                    ensure!(!path.contains('\0'), "文件路径包含无效字符");
-                }
                 let mut args = if matches!(self, Self::Stage(_)) {
                     vec!["add"]
                 } else if output(root, &["rev-parse", "--verify", "--quiet", "HEAD"], true)?
@@ -2073,19 +2093,7 @@ impl Operation {
                 } else {
                     vec!["rm", "-f", "--cached", "--ignore-unmatch"]
                 };
-                if paths.len() > 1 {
-                    let mut input = tempfile::tempfile().context("无法创建索引操作的路径列表")?;
-                    for path in paths {
-                        input.write_all(path.as_bytes())?;
-                        input.write_all(b"\0")?;
-                    }
-                    input.rewind()?;
-                    index_input = Some(input);
-                    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
-                } else {
-                    args.push("--");
-                    args.extend(paths.iter().map(String::as_str));
-                }
+                pathspec_input = append_literal_paths(&mut args, paths)?;
                 args
             }
             Self::StageAll => vec!["add", "--all", "--", "."],
@@ -2098,6 +2106,9 @@ impl Operation {
                     "--",
                     ".",
                 ]
+            }
+            Self::DiscardFiles { tracked, untracked } => {
+                return discard_files(root, tracked, untracked, crate::desktop::move_to_trash);
             }
             Self::Commit(message) => {
                 ensure!(!message.trim().is_empty(), "请输入提交说明");
@@ -2167,15 +2178,7 @@ impl Operation {
                 return recovery::recover(root, expected, *action, editor);
             }
         };
-        let out = if let Some(input) = index_input {
-            command(Some(root), false)
-                .args(args)
-                .stdin(input)
-                .output()
-                .with_context(|| format!("无法执行 Git（{}）", root.display()))?
-        } else {
-            output(root, &args, false)?
-        };
+        let out = write_with_pathspec(root, &args, pathspec_input)?;
         let stderr = trim(&out.stderr);
         let stdout = trim(&checked(out)?);
         if matches!(self, Self::Pull { .. }) {
@@ -2189,38 +2192,133 @@ impl Operation {
     }
 }
 
+fn append_literal_paths<'a>(
+    args: &mut Vec<&'a str>,
+    paths: &'a [String],
+) -> Result<Option<std::fs::File>> {
+    ensure!(!paths.is_empty(), "没有选中的文件");
+    for path in paths {
+        safe_relative(path)?;
+        ensure!(!path.contains('\0'), "文件路径包含无效字符");
+    }
+    if paths.len() == 1 {
+        args.extend(["--", paths[0].as_str()]);
+        return Ok(None);
+    }
+    let mut input = tempfile::tempfile().context("无法创建 Git 操作的路径列表")?;
+    for path in paths {
+        input.write_all(path.as_bytes())?;
+        input.write_all(b"\0")?;
+    }
+    input.rewind()?;
+    args.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    Ok(Some(input))
+}
+
+fn write_with_pathspec(root: &Path, args: &[&str], input: Option<std::fs::File>) -> Result<Output> {
+    if let Some(input) = input {
+        command(Some(root), false)
+            .args(args)
+            .stdin(input)
+            .output()
+            .with_context(|| format!("无法执行 Git（{}）", root.display()))
+    } else {
+        output(root, args, false)
+    }
+}
+
+fn discard_files(
+    root: &Path,
+    tracked: &[String],
+    untracked: &[String],
+    move_to_trash: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<String> {
+    let count = tracked.len() + untracked.len();
+    ensure!(count > 0, "没有选中的文件");
+    let mut trash_paths = confirm_discard_files(root, tracked, untracked)?;
+    if !tracked.is_empty() {
+        let mut args = vec!["restore", "--worktree", "--no-recurse-submodules"];
+        let input = append_literal_paths(&mut args, tracked)?;
+        checked(write_with_pathspec(root, &args, input)?)?;
+        if !untracked.is_empty() {
+            // A restore may take time or change the ignore rules.
+            trash_paths = confirm_discard_files(root, &[], untracked)?;
+        }
+    }
+    if !trash_paths.is_empty() {
+        move_to_trash(&trash_paths).context("无法将未跟踪文件移到系统回收站")?;
+    }
+    Ok(format!("已丢弃 {count} 个文件"))
+}
+
+fn confirm_discard_files(
+    root: &Path,
+    tracked: &[String],
+    untracked: &[String],
+) -> Result<Vec<PathBuf>> {
+    let changes = status(root)?.files;
+    let candidates: BTreeMap<_, _> = changes
+        .iter()
+        .filter(|file| file.can_discard())
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let lookup = |path: &str, untracked| {
+        candidates
+            .get(path)
+            .filter(|file| file.can_move_to_trash() == untracked)
+            .with_context(|| format!("{path} 的文件状态已变化，请刷新文件列表后重试"))
+    };
+    for path in tracked {
+        let file = lookup(path, false)?;
+        if file.code != 'M' {
+            check_discard_path(root, path, false)?;
+        }
+    }
+    untracked
+        .iter()
+        .map(|path| {
+            lookup(path, true)?;
+            check_discard_path(root, path, true)
+        })
+        .collect()
+}
+
 fn validate_worktree_restore(root: &Path) -> Result<()> {
     let changes = status(root)?.files;
     ensure!(
         changes.iter().all(|file| file.code != 'U'),
         "请先解决工作树中的冲突"
     );
-    for file in changes.iter().filter(|file| {
-        file.area == Area::Unstaged && matches!(file.code, 'D' | 'T') && !file.is_gitlink()
-    }) {
-        let path = safe_relative(&file.path)?;
-        let mut current = root.to_path_buf();
-        let mut parts = path.components().peekable();
-        while let Some(part) = parts.next() {
-            current.push(part);
-            let kind = match std::fs::symlink_metadata(&current) {
-                Ok(metadata) => metadata.file_type(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => return Err(error).context("无法检查待恢复路径"),
-            };
-            let matches_path = if parts.peek().is_some() {
-                kind.is_dir()
-            } else {
-                !kind.is_dir()
-            };
-            ensure!(
-                matches_path,
-                "恢复 {} 可能覆盖工作树中的其他文件",
-                file.path
-            );
-        }
+    for file in changes
+        .iter()
+        .filter(|file| file.can_discard_unstaged() && file.code != 'M')
+    {
+        check_discard_path(root, &file.path, false)?;
     }
     Ok(())
+}
+
+fn check_discard_path(root: &Path, path: &str, untracked: bool) -> Result<PathBuf> {
+    let relative = safe_relative(path)?;
+    let mut current = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let kind = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if !untracked && error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error).with_context(|| format!("无法检查 {path}")),
+        };
+        let matches_path = if parts.peek().is_some() {
+            kind.is_dir()
+        } else if untracked {
+            kind.is_file() || kind.is_symlink()
+        } else {
+            !kind.is_dir()
+        };
+        ensure!(matches_path, "{path} 已被其他文件或目录占用");
+    }
+    Ok(root.join(relative))
 }
 
 fn validate_branch(root: &Path, branch: &str) -> Result<()> {
@@ -2620,6 +2718,14 @@ mod tests {
         assert_eq!(trim(&run(root, &["rev-parse", "CHERRY_PICK_HEAD"])?), topic);
         let conflict = std::fs::read(&path)?;
         assert!(Operation::DiscardUnstaged.execute(root).is_err());
+        assert!(
+            Operation::DiscardFiles {
+                tracked: vec!["tracked.txt".into()],
+                untracked: vec![]
+            }
+            .execute(root)
+            .is_err()
+        );
         assert_eq!(std::fs::read(&path)?, conflict);
         git(&["cherry-pick", "--abort"])?;
         assert_eq!(std::fs::read_to_string(&path)?, "review\n");
@@ -2674,6 +2780,181 @@ mod tests {
         std::fs::write(&replacement, "keep me\n")?;
         assert!(Operation::DiscardUnstaged.execute(root).is_err());
         assert_eq!(std::fs::read_to_string(&replacement)?, "keep me\n");
+        Ok(())
+    }
+
+    #[test]
+    fn discard_selected_files_restores_only_literal_paths_from_index() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        let tracked = "选中 [1].txt";
+        let deleted = "-deleted.txt";
+        let other = "选中 1.txt";
+        for name in [tracked, deleted, other] {
+            std::fs::write(root.join(name), "baseline\n")?;
+        }
+        Operation::StageAll.execute(root)?;
+        Operation::Commit("baseline".into()).execute(root)?;
+        std::fs::write(root.join(tracked), "staged\n")?;
+        Operation::Stage(vec![tracked.into()]).execute(root)?;
+        for name in [tracked, other, "new.txt"] {
+            std::fs::write(root.join(name), "leave or restore\n")?;
+        }
+        std::fs::remove_file(root.join(deleted))?;
+
+        let mut cached = status(root)?;
+        let operation = Operation::DiscardFiles {
+            tracked: vec![tracked.into(), deleted.into()],
+            untracked: vec![],
+        };
+        operation.execute(root)?;
+        let readback = operation.after_success(Some(&cached)).readback.unwrap();
+        let Some(ConfirmedChange::Discard {
+            paths,
+            status: confirmed,
+        }) = readback.read(root)?
+        else {
+            panic!("expected confirmed restore paths");
+        };
+        assert_eq!(paths, BTreeSet::from([tracked.into(), deleted.into()]));
+        cached.remove_restored_files(paths, &confirmed);
+        assert_eq!(cached.files, status(root)?.files);
+        assert_eq!(std::fs::read(root.join(tracked))?, b"staged\n");
+        assert_eq!(std::fs::read(root.join(deleted))?, b"baseline\n");
+        assert_eq!(std::fs::read(root.join(other))?, b"leave or restore\n");
+        assert_eq!(std::fs::read(root.join("new.txt"))?, b"leave or restore\n");
+        assert_eq!(run(root, &["show", &format!(":{tracked}")])?, b"staged\n");
+        Ok(())
+    }
+
+    #[test]
+    fn discard_selected_files_rejects_the_batch_before_writing_if_a_target_is_unsafe() -> Result<()>
+    {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        for name in ["edited.txt", "occupied.txt", "clean.txt"] {
+            std::fs::write(root.join(name), "baseline\n")?;
+        }
+        Operation::StageAll.execute(root)?;
+        Operation::Commit("baseline".into()).execute(root)?;
+        std::fs::write(root.join("edited.txt"), "keep this edit\n")?;
+        std::fs::write(root.join("new.txt"), "keep this new file\n")?;
+        std::fs::remove_file(root.join("occupied.txt"))?;
+        std::fs::create_dir(root.join("occupied.txt"))?;
+        let replacement = root.join("occupied.txt/nested.txt");
+        std::fs::write(&replacement, "keep this folder\n")?;
+
+        for rejected in ["clean.txt", "new.txt", "occupied.txt", "missing.txt"] {
+            let operation = Operation::DiscardFiles {
+                tracked: vec!["edited.txt".into(), rejected.into()],
+                untracked: vec![],
+            };
+            assert!(operation.execute(root).is_err(), "accepted {rejected}");
+            assert_eq!(std::fs::read(root.join("edited.txt"))?, b"keep this edit\n");
+        }
+        assert_eq!(std::fs::read(replacement)?, b"keep this folder\n");
+        assert_eq!(
+            std::fs::read(root.join("new.txt"))?,
+            b"keep this new file\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discard_mixed_selection_moves_only_untracked_targets_and_removes_confirmed_rows()
+    -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        let trash = tempfile::tempdir()?;
+        log_fixture(root)?;
+        std::fs::write(root.join("tracked.txt"), "baseline\n")?;
+        Operation::StageAll.execute(root)?;
+        Operation::Commit("baseline".into()).execute(root)?;
+        std::fs::write(root.join("tracked.txt"), "edit\n")?;
+        let selected = "新文件 [1].txt";
+        let other = "新文件 1.txt";
+        for name in [selected, other] {
+            std::fs::write(root.join(name), "new file\n")?;
+        }
+        let mut cached = status(root)?;
+        let tracked = vec!["tracked.txt".into()];
+        let untracked = vec![selected.into()];
+        discard_files(root, &tracked, &untracked, |paths| {
+            assert_eq!(paths, [root.join(selected)]);
+            std::fs::rename(&paths[0], trash.path().join(selected))?;
+            Ok(())
+        })?;
+        let readback = Operation::DiscardFiles { tracked, untracked }
+            .after_success(Some(&cached))
+            .readback
+            .unwrap();
+        let Some(ConfirmedChange::Discard {
+            paths,
+            status: confirmed,
+        }) = readback.read(root)?
+        else {
+            panic!("expected confirmed discard paths");
+        };
+        cached.remove_restored_files(paths, &confirmed);
+        assert_eq!(cached.files, status(root)?.files);
+        assert_eq!(std::fs::read(root.join("tracked.txt"))?, b"baseline\n");
+        assert_eq!(std::fs::read(trash.path().join(selected))?, b"new file\n");
+        assert_eq!(std::fs::read(root.join(other))?, b"new file\n");
+        Ok(())
+    }
+
+    #[test]
+    fn discard_never_moves_untracked_targets_that_were_staged_or_became_ignored() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        std::fs::write(root.join(".gitignore"), "new.txt\n")?;
+        Operation::StageAll.execute(root)?;
+        Operation::Commit("baseline".into()).execute(root)?;
+        std::fs::write(root.join(".gitignore"), "")?;
+        std::fs::write(root.join("new.txt"), "keep this new file\n")?;
+        std::fs::write(root.join("staged.txt"), "keep this staged file\n")?;
+        Operation::Stage(vec!["staged.txt".into()]).execute(root)?;
+
+        let tracked = [".gitignore".into()];
+        assert!(
+            discard_files(root, &tracked, &["staged.txt".into()], |_| {
+                panic!("must not trash staged files");
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(root.join(".gitignore"))?, b"");
+        assert!(
+            discard_files(root, &tracked, &["new.txt".into()], |_| {
+                panic!("must not trash paths that became ignored during restore");
+            })
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(root.join("new.txt"))?,
+            b"keep this new file\n"
+        );
+        assert_eq!(std::fs::read(root.join(".gitignore"))?, b"new.txt\n");
+        Ok(())
+    }
+
+    #[test]
+    fn discard_one_untracked_file_works_before_the_first_commit() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        let trash = tempfile::tempdir()?;
+        log_fixture(root)?;
+        std::fs::write(root.join("new.txt"), "move this\n")?;
+        std::fs::write(root.join("keep.txt"), "keep this\n")?;
+        discard_files(root, &[], &["new.txt".into()], |paths| {
+            assert_eq!(paths, [root.join("new.txt")]);
+            std::fs::rename(&paths[0], trash.path().join("new.txt"))?;
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(trash.path().join("new.txt"))?, b"move this\n");
+        assert_eq!(std::fs::read(root.join("keep.txt"))?, b"keep this\n");
         Ok(())
     }
 
@@ -3021,6 +3302,14 @@ mod tests {
         let state = status(&parent)?;
         let moved = state.files.iter().find(|file| file.path == local).unwrap();
         assert_eq!(moved.area, Area::Unstaged);
+        assert!(
+            Operation::DiscardFiles {
+                tracked: vec![local.into()],
+                untracked: vec![]
+            }
+            .execute(&parent)
+            .is_err()
+        );
         let pair = compare(moved, None, state.head.as_deref());
         assert_eq!(
             diff_snapshot(&parent, &pair.left, local, pair.left_gitlink)?,

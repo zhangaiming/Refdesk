@@ -410,6 +410,7 @@ impl Desk {
                                     operation,
                                     Operation::Push
                                         | Operation::DiscardUnstaged
+                                        | Operation::DiscardFiles { .. }
                                         | Operation::Recover { .. }
                                 ),
                                 opening,

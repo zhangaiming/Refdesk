@@ -1,4 +1,89 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) const TRASH_NAME: &str = if cfg!(target_os = "macos") {
+    "废纸篓"
+} else {
+    "回收站"
+};
+
+#[cfg(target_os = "macos")]
+pub(crate) fn move_to_trash(paths: &[PathBuf]) -> anyhow::Result<()> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, ptr::NonNull};
+
+    let manager = NSFileManager::defaultManager();
+    for path in paths {
+        let bytes = CString::new(path.as_os_str().as_bytes())?;
+        let address = NonNull::new(bytes.as_ptr().cast_mut()).expect("CString has a buffer");
+        // The NUL-terminated path is live for the duration of the call.
+        let url = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                address, false, None,
+            )
+        };
+        manager
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|error| anyhow::anyhow!("{}：{error}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn move_to_trash(paths: &[PathBuf]) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{
+            System::Com::{
+                CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize,
+            },
+            UI::Shell::{
+                FOF_NO_CONNECTED_ELEMENTS, FOF_NOERRORUI, FOF_NORECURSION, FOF_SILENT,
+                FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
+                IFileOperation, IShellItem, SHCreateItemFromParsingName,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| {
+            let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            operation.SetOperationFlags(
+                FOFX_RECYCLEONDELETE
+                    | FOFX_ADDUNDORECORD
+                    | FOFX_EARLYFAILURE
+                    | FOF_NO_CONNECTED_ELEMENTS
+                    | FOF_NOERRORUI
+                    | FOF_NORECURSION
+                    | FOF_SILENT,
+            )?;
+            for path in paths {
+                let name = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>();
+                let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
+                operation.DeleteItem(&item, None)?;
+            }
+            operation.PerformOperations()?;
+            anyhow::ensure!(
+                !operation.GetAnyOperationsAborted()?.as_bool(),
+                "系统中止了回收站操作"
+            );
+            Ok(())
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn move_to_trash(_paths: &[PathBuf]) -> anyhow::Result<()> {
+    anyhow::bail!("此平台不支持系统回收站操作")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {

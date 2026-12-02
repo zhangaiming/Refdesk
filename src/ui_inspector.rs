@@ -1,4 +1,5 @@
-use crate::app::{Desk, FileSelection, Selection};
+use crate::app::{Desk, Dialog, FileSelection, Selection};
+use crate::desktop::TRASH_NAME;
 use crate::git::{Area, Change, Operation};
 use crate::theme;
 use crate::ui::{
@@ -744,6 +745,7 @@ impl Desk {
         #[cfg(windows)]
         let mut open = None;
         let mut index_operation = None;
+        let mut discard_paths = None;
         let mut select_all = None;
         let listing_changed = self.browser.rendered_request != self.browser.search_request;
         self.browser.rendered_request = self.browser.search_request;
@@ -1165,6 +1167,42 @@ impl Desk {
                                     };
                                     ui.close_menu();
                                 }
+                                if file.can_discard() {
+                                    let selected = files.iter().filter(|entry| {
+                                        entry.can_discard() && selection.paths.contains(&entry.path)
+                                    });
+                                    let count = if batch { selected.clone().count() } else { 1 };
+                                    let label = if count > 1 {
+                                        format!("丢弃所选改动 ({count})…")
+                                    } else {
+                                        "丢弃改动…".to_owned()
+                                    };
+                                    if ui
+                                        .add_enabled(can_update_index, egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        let (untracked, tracked) = if batch {
+                                            selected.partition::<Vec<_>, _>(|entry| {
+                                                entry.can_move_to_trash()
+                                            })
+                                        } else if file.can_move_to_trash() {
+                                            (vec![file], Vec::new())
+                                        } else {
+                                            (Vec::new(), vec![file])
+                                        };
+                                        discard_paths = Some((
+                                            tracked
+                                                .into_iter()
+                                                .map(|entry| entry.path.clone())
+                                                .collect::<Vec<_>>(),
+                                            untracked
+                                                .into_iter()
+                                                .map(|entry| entry.path.clone())
+                                                .collect::<Vec<_>>(),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                }
                             }
                             if self.settings.matching_tool(&file.path).is_some()
                                 && ui.button("用外部工具比较").clicked()
@@ -1225,6 +1263,32 @@ impl Desk {
         }
         if let (Some(operation), Some(root)) = (index_operation, self.active.clone()) {
             self.operate(ctx, root, operation);
+        }
+        if let (Some((tracked, untracked)), Some(root)) = (discard_paths, self.active.clone()) {
+            let count = tracked.len() + untracked.len();
+            let target = match (tracked.as_slice(), untracked.as_slice()) {
+                ([path], []) | ([], [path]) => format!("「{path}」的改动"),
+                _ => format!("这 {count} 个文件的改动"),
+            };
+            let mut question = format!("丢弃{target}？");
+            if !tracked.is_empty() {
+                question.push_str(&format!(
+                    "\n{} 个已跟踪文件将恢复到暂存区中的版本，未暂存改动无法撤销。",
+                    tracked.len()
+                ));
+            }
+            if !untracked.is_empty() {
+                question.push_str(&format!(
+                    "\n{} 个未跟踪文件将移到{TRASH_NAME}。",
+                    untracked.len()
+                ));
+            }
+            self.dialog = Some(Dialog::Operation {
+                root,
+                operation: Operation::DiscardFiles { tracked, untracked },
+                title: "丢弃改动",
+                question,
+            });
         }
     }
 }
