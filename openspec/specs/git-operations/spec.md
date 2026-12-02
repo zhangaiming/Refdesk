@@ -71,17 +71,17 @@ Refdesk SHALL 允许从本地分支的右键菜单选择已有远端分支作为
 
 ### Requirement: 显式运行远端操作
 
-Refdesk SHALL 通过活动仓库的 Git 提供获取、按 Git 配置拉取及推送。拉取和推送 SHALL 先显示操作确认。Git 返回的操作失败 SHALL 在客户端显示。
+Refdesk SHALL 通过活动仓库的 Git 提供获取、变基拉取、按 Git 配置拉取及推送。拉取和推送 SHALL 先显示操作确认。Git 返回的操作失败 SHALL 在客户端显示。
 
 #### Scenario: 选择远端操作
 
 - **WHEN** 用户选择「获取」、「拉取」或「原始获取」
-- **THEN** 三个入口 SHALL 分别执行 `git fetch --all`、`git pull --autostash` 和 `git pull`，后两项需先确认
+- **THEN** 三个入口 SHALL 分别执行 `git fetch --all`、`git pull --rebase --autostash` 和 `git pull`，后两项需先确认
 
 #### Scenario: 拉取无法快进
 
 - **WHEN** 用户确认拉取且本地分支与上游已分叉
-- **THEN** 拉取 SHALL 按当前分支的 Git 配置合并、变基或拒绝分叉，失败时显示错误
+- **THEN** 「拉取」SHALL 变基本地提交；「原始获取」SHALL 按当前分支的 Git 配置合并、变基或拒绝分叉，失败时显示错误
 
 #### Scenario: 恢复本地修改发生冲突
 

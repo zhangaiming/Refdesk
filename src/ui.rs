@@ -856,7 +856,7 @@ impl Desk {
                         operation,
                         title,
                         question: if autostash {
-                            "执行 git pull --autostash？Git 会在需要时临时保存本地修改，并在拉取后尝试恢复。"
+                            "执行 git pull --rebase --autostash，变基本地提交？Git 会在需要时临时保存本地修改，并在拉取后尝试恢复。"
                         } else {
                             "按当前分支的配置执行 git pull？"
                         }.into(),

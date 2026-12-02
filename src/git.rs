@@ -2144,7 +2144,7 @@ impl Operation {
                 vec!["tag", "--no-sign", "--", name, commit]
             }
             Self::Fetch => vec!["fetch", "--all"],
-            Self::Pull { autostash: true } => vec!["pull", "--autostash"],
+            Self::Pull { autostash: true } => vec!["pull", "--rebase", "--autostash"],
             Self::Pull { autostash: false } => vec!["pull"],
             Self::Push => vec!["push"],
             Self::SetUpstream { branch, upstream } => {
@@ -3520,7 +3520,9 @@ mod tests {
         assert_eq!(git(&["rev-parse", "HEAD"])?, before);
         assert_eq!(std::fs::read(&notes)?, b"local edit\n");
         git(&["config", "rebase.autoStash", "false"])?;
+        git(&["config", "branch.main.rebase", "false"])?;
         Operation::Pull { autostash: true }.execute(&receiver)?;
+        assert!(git(&["rev-parse", "--verify", "HEAD^2"]).is_err());
         assert_eq!(git(&["rev-parse", "HEAD^"])?, send(&["rev-parse", "HEAD"])?);
         assert_eq!(git(&["show", "HEAD:local"])?, b"local commit\n");
         assert_eq!(std::fs::read_to_string(&notes)?.trim_end(), "local edit");
@@ -3529,6 +3531,7 @@ mod tests {
         std::fs::write(sender.join("notes"), "upstream edit\n")?;
         send(&["commit", "-am", "edit notes upstream"])?;
         send(&["push", "origin", "main"])?;
+        git(&["config", "branch.main.rebase", "true"])?;
         git(&["config", "rebase.autoStash", "true"])?;
         let error = Operation::Pull { autostash: false }
             .execute(&receiver)
