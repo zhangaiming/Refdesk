@@ -18,6 +18,7 @@ enum Command {
     Layout(LayoutAction),
     Theme(usize),
     DiffTools,
+    CheckUpdate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,9 +110,11 @@ impl NativeMenu {
         // SAFETY: The signature of NSObject's init method is correct.
         let target: Retained<MenuTarget> = unsafe { msg_send![super(target), init] };
 
+        let update = target.item("检查更新…", "", Command::CheckUpdate);
+        app_menu.insertItem_atIndex(&update, 1);
         let diff_tools = target.item("Diff 工具设置…", ",", Command::DiffTools);
-        app_menu.insertItem_atIndex(&diff_tools, 2);
-        app_menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 3);
+        app_menu.insertItem_atIndex(&diff_tools, 3);
+        app_menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 4);
 
         let view = submenu(mtm, &main, ns_string!("显示"));
         let layout = submenu(mtm, &view, ns_string!("布局"));
@@ -169,7 +172,7 @@ impl NativeMenu {
             arranging: desk.arranging_layout,
             theme: desk.active_theme,
             visible: Pane::ALL.map(|pane| desk.settings.layout.root.has(pane)),
-            blocked: desk.dialog.is_some(),
+            blocked: desk.dialog.is_some() || desk.updater.visible(),
         };
         let target = self.target.ivars();
         let previous = target.last_state.replace(Some(state));
@@ -206,13 +209,14 @@ impl Desk {
             .as_ref()
             .and_then(|menu| menu.receiver.try_recv().ok())
         {
-            if self.dialog.is_some() {
+            if self.dialog.is_some() || self.updater.visible() {
                 continue;
             }
             match command {
                 Command::Layout(action) => self.apply_layout_action(action),
                 Command::Theme(index) => self.select_theme(ctx, index),
                 Command::DiffTools => self.tools_open = true,
+                Command::CheckUpdate => self.updater.check(ctx, true),
             }
         }
     }

@@ -476,6 +476,7 @@ pub(crate) struct Desk {
     history_search: Option<HistorySearch>,
     pub scroll_to: Option<usize>,
     pub dialog: Option<Dialog>,
+    pub(crate) updater: crate::updater::Updater,
     pub tools_open: bool,
     pub import_message: String,
     pub status_message: String,
@@ -627,6 +628,7 @@ impl Desk {
             history_search: None,
             scroll_to: None,
             dialog: None,
+            updater: crate::updater::Updater::new(),
             tools_open: false,
             import_message,
             status_message: warning.unwrap_or_default(),
@@ -653,6 +655,7 @@ impl Desk {
             desk.activate_path(ctx, path);
         }
         desk.tasks.read(Box::new(git::log_version));
+        desk.updater.check(ctx, false);
         desk
     }
 

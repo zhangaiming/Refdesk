@@ -73,6 +73,8 @@ pub struct Settings {
     pub prefetch_history: bool,
     pub branch_selection: BTreeMap<PathBuf, git::HistoryScope>,
     pub theme: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skipped_update_version: Option<String>,
     pub(crate) search_ignore_exceptions: BTreeMap<PathBuf, Vec<String>>,
     pub(crate) file_view: crate::file_browser::Options,
 }
@@ -88,6 +90,7 @@ impl Default for Settings {
             prefetch_history: true,
             branch_selection: BTreeMap::new(),
             theme: DEFAULT_THEME_ID.into(),
+            skipped_update_version: None,
             search_ignore_exceptions: Default::default(),
             file_view: Default::default(),
         }

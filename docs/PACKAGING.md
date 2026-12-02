@@ -2,14 +2,43 @@
 
 ## 版本标签和 GitHub Release
 
-将 `Cargo.toml` 和 `Cargo.lock` 的包版本更新到待发布版本，再从待发布提交创建并推送新的 `v<version>` 标签。该标签在同一次 [Refdesk CI](../.github/workflows/windows-ci.yml) 运行中触发两端的构建和测试。确认两个作业均通过，在 Actions 下载对应产物。
+将 `Cargo.toml` 和 `Cargo.lock` 的包版本更新到待发布版本，再从待发布提交创建并推送新的 `v<version>` 标签。该标签在同一次 [Refdesk CI](../.github/workflows/windows-ci.yml) 运行中触发两端的构建和测试。完成自动发布配置后，CI 会发布两端产物。尚在准备凭据时，可从 Actions 下载产物走手动流程。
 
 | Actions 产物 | 内容 |
 | --- | --- |
 | `refdesk-windows-x64` | `refdesk-<version>-windows-x64.exe` 和对应的 `.sha256` |
 | `refdesk-macos-arm64` | `refdesk-<version>-macos-arm64.zip` 和对应的 `.sha256`。ZIP 内含临时签名的 `Refdesk.app` |
 
-核对 Windows 产物的 SHA-256 和启动结果。macOS 产物先校验下载的 ZIP，再按下文完成 Developer ID 签名、公证、重新打包和启动验证。将两端最终产物及各自的 `.sha256` 一起上传到该标签的同一个 GitHub Release。
+手动发布时，核对两端产物的 SHA-256 和启动结果。macOS ZIP 解压后用 `codesign --verify --deep --strict Refdesk.app` 验证临时签名。将两端产物及各自的 `.sha256` 上传到该标签的同一个 GitHub Release。
+
+## GitHub Actions 自动发布
+
+在仓库的「Settings → Secrets and variables → Actions」配置下表。先准备 Secrets，最后设置 `REFDESK_UPDATE_PUBLIC_KEY`，接下来的稳定版标签会触发自动发布。该公钥在构建时进入客户端，发布私钥需持续保管并备份。
+
+| 类型 | 名称 | 值 |
+| --- | --- | --- |
+| Secret | `REFDESK_COS_SECRET_ID`、`REFDESK_COS_SECRET_KEY` | 专用腾讯云 CAM 发布子账号的 API 凭据 |
+| Secret | `REFDESK_UPDATE_SIGNING_KEY` | Ed25519 私钥种子的 64 位十六进制字符串 |
+| Variable | `REFDESK_UPDATE_PUBLIC_KEY` | 对应的 Ed25519 原始公钥，64 位十六进制字符串 |
+
+以下命令使用已安装 `cryptography` 的 Python 生成密钥。它会在当前目录创建仅当前用户可读的 `refdesk-update.seed`，并输出可放入 GitHub Variable 的公钥。将种子文件内容存入 GitHub Secret，私钥文件留在仓库外。
+
+```bash
+python3 - <<'PY'
+import os
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+key = Ed25519PrivateKey.generate()
+fd = os.open("refdesk-update.seed", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as secret:
+    secret.write(key.private_bytes_raw().hex())
+print(key.public_key().public_bytes_raw().hex())
+PY
+```
+
+COS 使用广州的 `refdesk-releases-1302963336` 通用桶。桶保持「私有读写」。发布子账号需要对 `releases/*` 写对象的权限，以及对 `latest.json` 读写对象的权限。CI 上传时用 `public-read` 对象 ACL 公开这几个发布文件，并用默认 HTTPS 域名验证下载。 [腾讯云 CAM 条件示例](https://cloud.tencent.com/document/product/436/71307) · [COS 对象 ACL](https://cloud.tencent.com/document/product/436/30752)
+
+标签 CI 会核对两端文件的 SHA-256，先上传 COS 并验证匿名下载，再发布 GitHub Release，最后覆盖签名的 `latest.json`。发布任务失败时可重跑失败作业，复用同次运行生成的两端产物。已公开版本需要修订时，用新的版本标签重新发布。
 
 ## Windows x64
 
@@ -108,42 +137,6 @@ python3 scripts/package-macos.py --output artifacts
 
 脚本从 Cargo 元数据确定版本和构建目录，核对 Mach-O 架构及最低 macOS 版本，生成应用包并验证临时签名，然后输出 ZIP 和 SHA-256。可在本机解压后从 Finder 打开 `Refdesk.app`。运行 Git 功能时，Mac 上需要可用的 `git`。
 
-### Developer ID 和 Apple 公证
+### 验证发布包
 
-公开发布使用有 Xcode 的 Mac。先在钥匙串安装带私钥的 **Developer ID Application** 证书，用 `security find-identity -v -p codesigning` 查看签名标识。首次配置时运行 `xcrun notarytool store-credentials refdesk-notary`，按提示将 Apple 账户的 Team ID 和 App 专用密码等信息存入钥匙串。也可使用获授权的 App Store Connect API 密钥。 [Apple 签名说明](https://developer.apple.com/developer-id/) · [公证工具说明](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
-
-将从 Actions 下载的 macOS ZIP 和 `.sha256` 放入 `ci-macos`。在 Bash 中设置实际版本和签名标识，再校验并解压 CI 文件。启用 Hardened Runtime 和安全时间戳后提交公证。 [Apple 公证要求](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
-
-```bash
-set -euo pipefail
-version='0.2.0'
-identity='Developer ID Application: YOUR NAME (TEAMID)'
-zip="refdesk-$version-macos-arm64.zip"
-ci_dir="$PWD/ci-macos"
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/refdesk-release.XXXXXX")"
-app="$work_dir/Refdesk.app"
-
-(cd "$ci_dir" && shasum -a 256 -c "$zip.sha256")
-ditto -x -k "$ci_dir/$zip" "$work_dir"
-codesign --force --sign "$identity" --options runtime --timestamp "$app"
-codesign --verify --strict --verbose=2 "$app"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$work_dir/notary.zip"
-xcrun notarytool submit "$work_dir/notary.zip" --keychain-profile refdesk-notary --wait
-```
-
-确认公证结果为 `Accepted` 后，在同一 Bash 会话继续。若公证被拒绝，将返回的提交 ID 设为 `submission_id`，运行 `xcrun notarytool log "$submission_id" --keychain-profile refdesk-notary` 查看原因。将票据装订到 `.app` 后重新生成最终 ZIP。 [Apple 打包说明](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
-
-```bash
-xcrun stapler staple "$app"
-xcrun stapler validate "$app"
-codesign --verify --strict --verbose=2 "$app"
-spctl --assess --type execute --verbose=2 "$app"
-
-dist_dir="$work_dir/release"
-mkdir -p "$dist_dir"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$dist_dir/$zip"
-(cd "$dist_dir" && shasum -a 256 "$zip" > "$zip.sha256" && shasum -a 256 -c "$zip.sha256")
-printf '%s\n' "$dist_dir/$zip" "$dist_dir/$zip.sha256"
-```
-
-在 Apple Silicon Mac 上验收最终 ZIP 的解压件。用 `lipo -archs` 检查 `Refdesk.app/Contents/MacOS/refdesk` 输出 `arm64`，复核签名和票据，再从 Finder 打开。确认 `/usr/bin/git --version` 可用，用独立测试账户打开一个小型 Git 仓库，检查中文标签、提交图和工作树状态。公开发布使用最后输出的 ZIP 和 SHA-256 成对上传。
+在 Apple Silicon Mac 上校验 ZIP 的 SHA-256 并解压。用 `lipo -archs` 检查 `Refdesk.app/Contents/MacOS/refdesk` 输出 `arm64`，并用 `codesign --verify --deep --strict Refdesk.app` 检查签名。打开一个小型 Git 仓库，检查中文标签、提交图和工作树状态。

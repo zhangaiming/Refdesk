@@ -647,6 +647,16 @@ impl eframe::App for Desk {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if let Some(plan) = self
+            .updater
+            .poll(self.settings.skipped_update_version.as_deref())
+        {
+            self.save();
+            if self.updater.launch(plan) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
         #[cfg(target_os = "macos")]
         self.process_native_menu(ctx);
         let colors = theme::palette(ctx);
@@ -654,6 +664,7 @@ impl eframe::App for Desk {
         self.background_status(ctx);
         self.prefetch(ctx);
         if self.dialog.is_none()
+            && !self.updater.visible()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5))
         {
             self.refresh(ctx);
@@ -712,6 +723,7 @@ impl eframe::App for Desk {
             );
         }
         self.dialogs(ctx);
+        self.update_dialog(ctx);
         self.path_log_window(ctx);
         self.report_frame(ctx);
         self.request_operation_followups(ctx);
@@ -795,10 +807,18 @@ impl Desk {
         if diff_tools.clicked() {
             self.tools_open = true;
         }
+        let check_update = tools.add_enabled(
+            self.dialog.is_none() && !self.updater.visible(),
+            title_button("检查更新"),
+        );
+        if check_update.clicked() {
+            self.updater.check(ui.ctx(), true);
+        }
         let appearance = appearance_menu(&mut tools, &self.themes, self.active_theme);
         let layout = self.layout_menu(&mut tools);
         let tools_bounds = diff_tools
             .rect
+            .union(check_update.rect)
             .union(appearance.response.rect)
             .union(layout.rect);
         let caption_area = Rect::from_min_max(pos2(caption_x, row.top()), row.max);

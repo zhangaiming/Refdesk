@@ -5,6 +5,9 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 
+env:
+  REFDESK_UPDATE_PUBLIC_KEY: ${{ vars.REFDESK_UPDATE_PUBLIC_KEY }}
+
 jobs:
   windows:
     name: Windows Release
@@ -94,3 +97,39 @@ jobs:
           path: ${{ runner.temp }}/refdesk-macos-arm64/
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    name: Publish GitHub Release and COS update
+    if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') && vars.REFDESK_UPDATE_PUBLIC_KEY != ''
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: refdesk-stable-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: refdesk-windows-x64
+          path: release/windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: refdesk-macos-arm64
+          path: release/macos
+      - name: Install release dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/refdesk-publish"
+          "$RUNNER_TEMP/refdesk-publish/bin/pip" install cos-python-sdk-v5==1.9.46 cryptography==51.0.0
+      - name: Publish release and advance signed update feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFDESK_UPDATE_SIGNING_KEY: ${{ secrets.REFDESK_UPDATE_SIGNING_KEY }}
+          REFDESK_COS_SECRET_ID: ${{ secrets.REFDESK_COS_SECRET_ID }}
+          REFDESK_COS_SECRET_KEY: ${{ secrets.REFDESK_COS_SECRET_KEY }}
+        run: |
+          "$RUNNER_TEMP/refdesk-publish/bin/python" scripts/publish-release.py "$GITHUB_REF_NAME" release

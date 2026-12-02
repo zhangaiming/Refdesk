@@ -6,6 +6,7 @@ use crate::ui::{
     Checkbox, TITLE_HEIGHT, WINDOW_BUTTON_WIDTH, compact_button, paint, small_button,
     window_close_button,
 };
+use crate::updater::Phase;
 use eframe::egui::{
     self, Align, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2,
     emath::GuiRounding, pos2,
@@ -22,6 +23,10 @@ fn dialog_frame(ctx: &egui::Context) -> Frame {
 }
 
 fn dialog_title(ui: &mut egui::Ui, title: &str, focused: bool) -> bool {
+    dialog_title_with_close(ui, title, focused, true)
+}
+
+fn dialog_title_with_close(ui: &mut egui::Ui, title: &str, focused: bool, closable: bool) -> bool {
     let colors = theme::palette(ui.ctx());
     let corners = ui.visuals().window_corner_radius;
     let (row, _) = ui.allocate_exact_size(
@@ -48,7 +53,7 @@ fn dialog_title(ui: &mut egui::Ui, title: &str, focused: bool) -> bool {
         ne: corners.ne,
         ..CornerRadius::ZERO
     };
-    let closed = window_close_button(ui, close, focused, rounding).clicked();
+    let closed = closable && window_close_button(ui, close, focused, rounding).clicked();
 
     let scale = ui.ctx().pixels_per_point();
     let row = row.round_to_pixels(scale);
@@ -106,6 +111,19 @@ fn confirmation_buttons(
     focus_cancel: bool,
     confirm: impl FnOnce(),
 ) -> bool {
+    confirmation_buttons_with_alternate(ui, label, enabled, dangerous, focus_cancel, None, confirm)
+        .0
+}
+
+fn confirmation_buttons_with_alternate(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    dangerous: bool,
+    focus_cancel: bool,
+    alternate: Option<&str>,
+    confirm: impl FnOnce(),
+) -> (bool, bool) {
     let cancel = "取消";
     let font = egui::TextStyle::Button.resolve(ui.style());
     let action_width = |text: &str| {
@@ -119,35 +137,38 @@ fn confirmation_buttons(
     };
     let cancel_size = Vec2::new(action_width(cancel), 28.0);
     let confirm_size = Vec2::new(action_width(label), 28.0);
+    let alternate_size = alternate.map(|label| Vec2::new(action_width(label), 28.0));
+    let gap = ui.spacing().item_spacing.x;
     let row_size = Vec2::new(
-        cancel_size.x + ui.spacing().item_spacing.x + confirm_size.x,
+        cancel_size.x + gap + confirm_size.x + alternate_size.map_or(0.0, |size| size.x + gap),
         28.0,
     );
     ui.add_space(12.0);
-    let (cancelled, confirmed) = ui
+    let (cancelled, alternated, confirmed) = ui
         .with_layout(Layout::top_down(Align::Max), |ui| {
             ui.allocate_ui_with_layout(row_size, Layout::left_to_right(Align::Center), |ui| {
                 let cancel = ui.add(egui::Button::new(cancel).min_size(cancel_size));
                 if focus_cancel {
                     cancel.request_focus();
                 }
+                let alternated = alternate.zip(alternate_size).is_some_and(|(label, size)| {
+                    ui.add(egui::Button::new(label).min_size(size)).clicked()
+                });
                 let button = egui::Button::new(label).min_size(confirm_size);
                 let action = if dangerous && enabled {
                     danger_button(ui, button)
                 } else {
                     ui.add_enabled(enabled, button)
                 };
-                (cancel.clicked(), action.clicked())
+                (cancel.clicked(), alternated, action.clicked())
             })
             .inner
         })
         .inner;
     if confirmed {
         confirm();
-        true
-    } else {
-        cancelled
     }
+    (cancelled || alternated || confirmed, alternated)
 }
 
 fn tracking_picker<'a>(
@@ -241,6 +262,149 @@ fn tracking_controls(ui: &mut egui::Ui, dialog: &mut TrackingDialog) -> Option<O
 }
 
 impl Desk {
+    pub(crate) fn update_dialog(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+
+        if self.dialog.is_some() || !self.updater.visible() {
+            return;
+        }
+        let phase = &self.updater.phase;
+        let (title, closable) = match phase {
+            Phase::Idle => return,
+            Phase::Checking { .. } => ("检查更新", false),
+            Phase::Available(_) => ("发现新版本", true),
+            Phase::Downloading { .. } => ("正在下载更新", false),
+            Phase::Ready { .. } => ("下载完成", true),
+            Phase::Preparing(_) => ("正在准备更新", false),
+            Phase::UpToDate => ("已是最新版本", true),
+            Phase::Failed(_) => ("更新失败", true),
+        };
+        let can_restart = self.operations.is_empty();
+        let mut confirmed = false;
+        let mut skip_version = None;
+        let modal = egui::Modal::new(egui::Id::new("refdesk-update"))
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(420.0_f32.min(ctx.screen_rect().width()));
+                let close = dialog_title_with_close(ui, title, self.focused, closable);
+                let body_closed = dialog_body()
+                    .show(ui, |ui| match phase {
+                        Phase::Checking { .. } => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("正在检查 Refdesk 更新…");
+                            });
+                            false
+                        }
+                        Phase::Available(release) => {
+                            ui.label(format!(
+                                "Refdesk {} 已发布。当前版本为 {}。",
+                                release.version,
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                            ui.label(format!(
+                                "下载大小 {:.1} MiB",
+                                release.size as f64 / 1_048_576.0
+                            ));
+                            let (closed, skipped) = confirmation_buttons_with_alternate(
+                                ui,
+                                "下载更新",
+                                true,
+                                false,
+                                false,
+                                Some("跳过此版本"),
+                                || confirmed = true,
+                            );
+                            if skipped {
+                                skip_version = Some(release.version.to_string());
+                            }
+                            closed
+                        }
+                        Phase::Downloading { release, received } => {
+                            let bytes = received.load(Ordering::Relaxed);
+                            ui.label(format!("Refdesk {}", release.version));
+                            let fraction = bytes as f32 / release.size as f32;
+                            ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                            if bytes == release.size {
+                                ui.label("正在校验发布包…");
+                            } else {
+                                ui.label(format!(
+                                    "{:.1} / {:.1} MiB",
+                                    bytes as f64 / 1_048_576.0,
+                                    release.size as f64 / 1_048_576.0
+                                ));
+                            }
+                            false
+                        }
+                        Phase::Ready { release, .. } => {
+                            ui.label(format!("Refdesk {} 已下载并通过校验。", release.version));
+                            if can_restart {
+                                ui.label("取消后会保留更新包，可稍后安装。");
+                            } else {
+                                ui.label("请等待正在运行的 Git 操作完成后再重启。");
+                            }
+                            confirmation_buttons(
+                                ui,
+                                "立即重启 Refdesk",
+                                can_restart,
+                                false,
+                                false,
+                                || confirmed = true,
+                            )
+                        }
+                        Phase::Preparing(version) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("正在准备安装 Refdesk {version}…"));
+                            });
+                            false
+                        }
+                        Phase::UpToDate => {
+                            ui.label(format!(
+                                "当前版本为 Refdesk {}。",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                            ui.add_space(12.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.button("确定").clicked()
+                            })
+                            .inner
+                        }
+                        Phase::Failed(error) => {
+                            ui.label(error);
+                            confirmation_buttons(ui, "重新检查", true, false, false, || {
+                                confirmed = true;
+                            })
+                        }
+                        Phase::Idle => false,
+                    })
+                    .inner;
+                close || body_closed
+            });
+        if let Some(version) = skip_version {
+            self.settings.skipped_update_version = Some(version);
+            self.save();
+            self.updater.phase = Phase::Idle;
+            ctx.request_repaint();
+        } else if confirmed {
+            match phase {
+                Phase::Available(release) => self.updater.download(ctx, release.clone()),
+                Phase::Ready { release, path } => {
+                    self.updater.prepare(ctx, release.clone(), path.clone());
+                }
+                Phase::Failed(_) => {
+                    self.updater.phase = Phase::Idle;
+                    self.updater.check(ctx, true);
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+        } else if closable && (modal.inner || modal.should_close()) {
+            self.updater.phase = Phase::Idle;
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         let colors = theme::palette(ctx);
         if let Some(mut dialog) = self.dialog.take() {

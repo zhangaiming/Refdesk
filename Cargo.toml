@@ -1,6 +1,6 @@
 [package]
 name = "refdesk"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 rust-version = "1.88"
 description = "A native Git workbench with a commit graph and spreadsheet diffs"
@@ -13,12 +13,16 @@ crossbeam-channel = "0.5"
 dirs = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 egui_extras = { version = "0.31.1", default-features = false, features = ["svg"] }
+fs2 = "0.4"
 globset = "0.4"
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 nucleo-matcher = "0.3.1"
 png = "0.18"
 regex-automata = { version = "0.4", default-features = false, features = ["meta", "syntax", "unicode"] }
 rfd = { version = "0.15", default-features = false }
+ring = "0.17"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -28,6 +32,7 @@ tempfile = "3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "time"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
@@ -48,6 +53,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSCell", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString", "CFURL"] }

@@ -34,6 +34,7 @@ mod ui_layout;
 mod ui_recovery;
 mod ui_text;
 mod ui_workbook;
+mod updater;
 #[cfg(windows)]
 mod window_chrome;
 #[cfg(windows)]
@@ -50,6 +51,19 @@ fn main() -> eframe::Result<()> {
     let mut paths = Vec::new();
     let mut import = false;
     let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments
+        .next_if(|argument| argument == updater::INSTALL_ARGUMENT)
+        .is_some()
+    {
+        let result = updater::run_installer(arguments);
+        if let Err(error) = &result {
+            let _ = rfd::MessageDialog::new()
+                .set_title("Refdesk 更新失败")
+                .set_description(format!("{error:#}"))
+                .show();
+        }
+        std::process::exit(i32::from(result.is_err()));
+    }
     if arguments
         .peek()
         .is_some_and(|argument| argument == git::REBASE_EDITOR_ARGUMENT)
