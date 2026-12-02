@@ -1,9 +1,13 @@
 use crate::app::{Desk, Dialog};
 use crate::git::Operation;
-use crate::theme::{self, Theme};
+use crate::theme;
+#[cfg(not(target_os = "macos"))]
+use crate::theme::Theme;
+#[cfg(not(target_os = "macos"))]
+use eframe::egui::UiBuilder;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Galley, Layout, Margin, Painter, Rect, RichText,
-    Sense, Stroke, UiBuilder, Vec2, pos2, text::LayoutJob,
+    Sense, Stroke, Vec2, pos2, text::LayoutJob,
 };
 use std::path::PathBuf;
 
@@ -18,6 +22,7 @@ pub(crate) const MULTI_SELECT_MODIFIER: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl"
 };
+#[cfg(not(target_os = "macos"))]
 const TOOLBAR_HEIGHT: f32 = 40.0;
 pub(crate) const TITLE_HEIGHT: f32 = 34.0;
 const TITLE_BUTTON_HEIGHT: f32 = 24.0;
@@ -51,12 +56,14 @@ pub(crate) fn click_modifiers(response: &egui::Response) -> egui::Modifiers {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) struct WindowButtons {
     pub maximized: bool,
     pub maximize_hovered: bool,
     pub maximize_pressed: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 #[cfg_attr(
     not(windows),
     expect(dead_code, reason = "Win32 uses these hit-test regions")
@@ -301,6 +308,7 @@ pub(crate) fn filter_field(
         .min_size(Vec2::new(0.0, CONTROL_HEIGHT))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn toolbar_mark(ui: &mut egui::Ui) {
     let colors = theme::palette(ui.ctx());
     let (mark, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
@@ -321,12 +329,14 @@ pub(crate) fn title_button(text: &str) -> egui::Button<'_> {
     compact_button(text).min_size(Vec2::new(TITLE_BUTTON_MIN_WIDTH, TITLE_BUTTON_HEIGHT))
 }
 
+#[cfg(not(target_os = "macos"))]
 enum AppearanceAction {
     Select(usize),
     #[cfg(windows)]
     OpenDirectory,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn appearance_menu(
     ui: &mut egui::Ui,
     themes: &[Theme],
@@ -369,6 +379,7 @@ fn appearance_menu(
     egui::InnerResponse::new(menu.inner.flatten(), menu.response)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn window_buttons(ui: &mut egui::Ui, area: Rect, buttons: WindowButtons, focused: bool) -> Rect {
     let colors = theme::palette(ui.ctx());
     use egui::{ViewportCommand, WidgetInfo, WidgetType};
@@ -635,8 +646,10 @@ impl eframe::App for Desk {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let colors = theme::palette(ctx);
         self.events(ctx);
+        #[cfg(target_os = "macos")]
+        self.process_native_menu(ctx);
+        let colors = theme::palette(ctx);
         self.position_capture(ctx);
         self.background_status(ctx);
         self.prefetch(ctx);
@@ -645,27 +658,33 @@ impl eframe::App for Desk {
         {
             self.refresh(ctx);
         }
-        #[cfg(windows)]
-        let caption = self.window_chrome.as_ref().map(|chrome| chrome.buttons());
-        #[cfg(not(windows))]
-        let caption: Option<WindowButtons> = None;
-        let title_height = if caption.is_some() {
-            TITLE_HEIGHT
-        } else {
-            TOOLBAR_HEIGHT
+        #[cfg(target_os = "macos")]
+        let title_border: Option<Rect> = None;
+        #[cfg(not(target_os = "macos"))]
+        let (title_border, next_theme) = {
+            #[cfg(windows)]
+            let caption = self.window_chrome.as_ref().map(|chrome| chrome.buttons());
+            #[cfg(not(windows))]
+            let caption: Option<WindowButtons> = None;
+            let title_height = if caption.is_some() {
+                TITLE_HEIGHT
+            } else {
+                TOOLBAR_HEIGHT
+            };
+            let title = egui::TopBottomPanel::top("workbench")
+                .exact_height(title_height)
+                .show_separator_line(false)
+                .frame(Frame::new())
+                .show(ctx, |ui| self.title_bar(ui, title_height, caption));
+            let (title_regions, next_theme) = title.inner;
+            #[cfg(windows)]
+            if let Some(chrome) = &self.window_chrome {
+                chrome.set_toolbar_regions(title_regions, ctx.pixels_per_point());
+            }
+            #[cfg(not(windows))]
+            let _ = title_regions;
+            (Some(title.response.rect), next_theme)
         };
-        let title = egui::TopBottomPanel::top("workbench")
-            .exact_height(title_height)
-            .show_separator_line(false)
-            .frame(Frame::new())
-            .show(ctx, |ui| self.title_bar(ui, title_height, caption));
-        let (title_regions, next_theme) = title.inner;
-        #[cfg(windows)]
-        if let Some(chrome) = &self.window_chrome {
-            chrome.set_toolbar_regions(title_regions, ctx.pixels_per_point());
-        }
-        #[cfg(not(windows))]
-        let _ = title_regions;
         let status = egui::TopBottomPanel::bottom("status")
             .show_separator_line(false)
             .frame(panel(colors.chrome, 0, 0))
@@ -681,10 +700,11 @@ impl eframe::App for Desk {
             .show(ctx, |ui| self.workspace(ui));
         let painter = ctx.layer_painter(egui::LayerId::background());
         let pixel = 1.0 / ctx.pixels_per_point();
-        for (rect, y) in [
-            (title.response.rect, title.response.rect.bottom() - pixel),
-            (status.response.rect, status.response.rect.top()),
-        ] {
+        let borders = title_border
+            .map(|rect| (rect, rect.bottom() - pixel))
+            .into_iter()
+            .chain([(status.response.rect, status.response.rect.top())]);
+        for (rect, y) in borders {
             painter.rect_filled(
                 Rect::from_min_size(pos2(rect.left(), y), Vec2::new(rect.width(), pixel)),
                 0.0,
@@ -695,17 +715,14 @@ impl eframe::App for Desk {
         self.path_log_window(ctx);
         self.report_frame(ctx);
         self.request_operation_followups(ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.native_menu {
+            menu.sync(self);
+        }
+        #[cfg(not(target_os = "macos"))]
         match next_theme {
             Some(AppearanceAction::Select(index)) => {
-                self.active_theme = index;
-                let theme = &self.themes[index];
-                self.settings.theme.clone_from(&theme.id);
-                theme.apply(ctx);
-                #[cfg(windows)]
-                if let Some(chrome) = &self.window_chrome {
-                    chrome.apply_theme(theme);
-                }
-                self.save();
+                self.select_theme(ctx, index);
             }
             #[cfg(windows)]
             Some(AppearanceAction::OpenDirectory) => {
@@ -719,6 +736,19 @@ impl eframe::App for Desk {
 }
 
 impl Desk {
+    pub(crate) fn select_theme(&mut self, ctx: &egui::Context, index: usize) {
+        self.active_theme = index;
+        let theme = &self.themes[index];
+        self.settings.theme.clone_from(&theme.id);
+        theme.apply(ctx);
+        #[cfg(windows)]
+        if let Some(chrome) = &self.window_chrome {
+            chrome.apply_theme(theme);
+        }
+        self.save();
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn title_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -1139,7 +1169,7 @@ mod tests {
 
     #[test]
     fn status_strip_toggles_on_double_click_across_its_width() {
-        let themes = Theme::load(tempfile::tempdir().unwrap().path());
+        let themes = theme::Theme::load(tempfile::tempdir().unwrap().path());
         for theme in themes {
             for x in [15.0, 240.0, 475.0] {
                 let ctx = egui::Context::default();

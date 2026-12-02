@@ -16,6 +16,8 @@ mod history;
 mod image_diff;
 mod layout;
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 mod settings;
 mod syntax;
 mod tasks;
@@ -106,6 +108,10 @@ fn main() -> eframe::Result<()> {
                     warning.push_str(&desk.status_message);
                 }
                 desk.tell(warning, true);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                desk.native_menu = Some(macos_menu::NativeMenu::install(&context.egui_ctx, &desk)?);
             }
             Ok(Box::new(desk))
         }),

@@ -1,6 +1,6 @@
 # Refdesk
 
-Refdesk 是面向 Windows x64 和 Apple Silicon Mac 的 Rust Git 桌面客户端。默认打开提交图布局，可以从顶栏「布局」切换到工作树预设。
+Refdesk 是面向 Windows x64 和 Apple Silicon Mac 的 Rust Git 桌面客户端。默认打开提交图布局，可以在「布局」切换到工作树预设。
 
 ## 启动
 
@@ -11,6 +11,8 @@ Windows 上双击项目根目录的 **Start-Refdesk.cmd**，或者在 PowerShell
 启动器和直接运行 `refdesk.exe` 默认共用 `%APPDATA%\Refdesk\settings.json`，用它恢复已登记仓库和上次活动仓库。需要使用独立会话时，可通过 `REFDESK_CONFIG` 指定文件。
 
 Apple Silicon Mac 上解压 macOS ZIP，然后从 Finder 打开 `Refdesk.app`。仓库操作需要有可用的 Git。
+
+macOS 的「布局」和「外观」位于系统菜单栏的「显示」菜单。应用菜单中的「Diff 工具设置…」也可用 `⌘,` 打开。Windows 的三个入口位于窗口顶栏。
 
 从旧版启动器迁移时，若用户目录下还没有 `settings.json`，可将项目里的 `.local/settings.json` 整份复制过去，保留原有仓库、分支选择和 Diff Tools 设置。
 
@@ -39,7 +41,7 @@ Apple Silicon Mac 上解压 macOS ZIP，然后从 Finder 打开 `Refdesk.app`。
 - Excel 内置视图按坐标比较工作表、值和公式。「Excel Diff ↗」会用已匹配的外部规则打开两个文件版本。工具配置可以从 SmartGit 导入，也可以手动添加和排序。按从上到下的规则顺序匹配。
 - 选中文件时，差异窗格立即显示文件名与左右版本表头。每侧就绪后即可查看，空版本和读取失败也会在对应一侧显示。文本行对齐和工作簿变化在两侧可比较后补上。
 - 选中 PNG、JPEG、BMP、GIF 或 WebP 文件，差异窗格会并排显示旧图和新图，标注像素尺寸，并用棋盘格显示透明区域。默认使用共同比例适应窗格，点击「100%」可按原始像素查看并拖动两侧。动态图显示首帧。Git LFS 图片优先使用本地缓存，缺少对象时通过 Git LFS 在后台按需下载。
-- 标题栏「外观」内置冷白蓝、暖白棕两套亮色和暖灰绿、深蓝灰两套暗色。首次使用默认暖灰绿。切换立即生效，重启时恢复所选主题。
+- 「外观」内置冷白蓝、暖白棕两套亮色和暖灰绿、深蓝灰两套暗色。首次使用默认暖灰绿。切换立即生效，重启时恢复所选主题。
 
 ## 窗格布局与 Git 输出
 
@@ -53,7 +55,7 @@ Apple Silicon Mac 上解压 macOS ZIP，然后从 Finder 打开 `Refdesk.app`。
 
 ## 外部主题
 
-Refdesk 启动时读取 `%APPDATA%\Refdesk\themes` 下的独立 JSON 文件。设置 `REFDESK_CONFIG` 时，读取该会话文件旁的 `themes` 子目录。「外观」菜单底部的「自定义主题...」可直接打开该目录。添加、编辑或删除文件后重启，再在「外观」中选择。
+Refdesk 启动时读取 `%APPDATA%\Refdesk\themes` 下的独立 JSON 文件。设置 `REFDESK_CONFIG` 时，读取该会话文件旁的 `themes` 子目录。Windows 的「外观」菜单底部可用「自定义主题...」打开该目录。添加、编辑或删除文件后重启，再在「外观」中选择。
 
 - 新版首次使用当前数据目录时会写入浅灰蓝和炭灰紫示例，保留已有同名文件。之后删除示例也不会重新生成。可复制 [浅灰蓝](assets/themes/neutral-light.json) 或 [炭灰紫](assets/themes/neutral-dark.json) 作为模板。文件名去掉 `.json` 是会话记录的主题 ID，英文字母按小写匹配。为新主题使用不同的文件名。
 - `name` 是菜单名称，`mode` 为 `light` 或 `dark`，`palette` 包含模板中的全部色板字段。颜色使用 `#RRGGBB`，`lanes` 有八种提交轨道色，`shadow` 为 0 至 255 的阴影透明度值，255 最深。

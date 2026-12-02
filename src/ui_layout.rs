@@ -7,6 +7,25 @@ use eframe::egui::{
     self, Align, Align2, FontId, Layout, Rect, Sense, Stroke, UiBuilder, pos2, vec2,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum LayoutAction {
+    Arrange,
+    Preset { worktree: bool },
+    Toggle(Pane),
+    Export,
+    Import,
+}
+
+impl LayoutAction {
+    pub(crate) fn arrange_title(arranging: bool) -> &'static str {
+        if arranging {
+            "完成排列"
+        } else {
+            "排列窗格…"
+        }
+    }
+}
+
 #[derive(Default)]
 struct Edit {
     persist: bool,
@@ -63,51 +82,30 @@ impl Desk {
         }
     }
 
-    pub(crate) fn layout_menu(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let editing_id = egui::Id::new("arrange-workbench");
-        let editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
-        if editing {
-            let done = ui.add(crate::ui::title_button("完成排列"));
-            if done.clicked() {
-                ui.data_mut(|d| d.insert_temp(editing_id, false));
+    pub(crate) fn can_toggle_pane(&self, pane: Pane) -> bool {
+        !matches!(self.settings.layout.root, Node::Pane(visible) if visible == pane)
+    }
+
+    pub(crate) fn apply_layout_action(&mut self, action: LayoutAction) {
+        match action {
+            LayoutAction::Arrange => self.arranging_layout = !self.arranging_layout,
+            LayoutAction::Preset { worktree } => {
+                self.settings.layout = WorkspaceLayout::preset(worktree);
+                if worktree {
+                    self.choose_worktree();
+                }
+                self.save();
             }
-            return done;
-        }
-        egui::menu::menu_custom_button(ui, crate::ui::title_button("布局"), |ui| {
-            if ui.button("排列窗格…").clicked() {
-                ui.data_mut(|d| d.insert_temp(editing_id, true));
-                ui.close_menu();
-            }
-            for (name, worktree) in [("工作树", true), ("提交图", false)] {
-                if ui.button(format!("{name}预设")).clicked() {
-                    self.settings.layout = WorkspaceLayout::preset(worktree);
-                    if worktree {
-                        self.choose_worktree();
-                    }
+            LayoutAction::Toggle(pane) if self.can_toggle_pane(pane) => {
+                if pane == Pane::Output {
+                    self.toggle_output();
+                } else {
+                    self.settings.layout.root.toggle(pane);
                     self.save();
-                    ui.close_menu();
                 }
             }
-            ui.menu_button("显示窗格", |ui| {
-                for pane in Pane::ALL {
-                    let mut visible = self.settings.layout.root.has(pane);
-                    let last = matches!(self.settings.layout.root, Node::Pane(p) if p==pane);
-                    if ui
-                        .add_enabled(!last, egui::Checkbox::new(&mut visible, pane.title()))
-                        .changed()
-                    {
-                        if pane == Pane::Output {
-                            self.toggle_output();
-                        } else {
-                            self.settings.layout.root.toggle(pane);
-                            self.save();
-                        }
-                    }
-                }
-            });
-            ui.separator();
-            if ui.button("保存布局到文件…").clicked() {
-                ui.close_menu();
+            LayoutAction::Toggle(_) => {}
+            LayoutAction::Export => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("布局", &["json"])
                     .set_file_name("refdesk-layout.json")
@@ -119,8 +117,7 @@ impl Desk {
                     }
                 }
             }
-            if ui.button("从文件载入布局…").clicked() {
-                ui.close_menu();
+            LayoutAction::Import => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("布局", &["json"])
                     .pick_file()
@@ -132,6 +129,53 @@ impl Desk {
                         }
                         Err(e) => self.tell(format!("无法载入布局：{e}"), true),
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn layout_menu(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        if self.arranging_layout {
+            let done = ui.add(crate::ui::title_button(LayoutAction::arrange_title(true)));
+            if done.clicked() {
+                self.apply_layout_action(LayoutAction::Arrange);
+            }
+            return done;
+        }
+        egui::menu::menu_custom_button(ui, crate::ui::title_button("布局"), |ui| {
+            if ui.button(LayoutAction::arrange_title(false)).clicked() {
+                self.apply_layout_action(LayoutAction::Arrange);
+                ui.close_menu();
+            }
+            for (label, worktree) in [("工作树预设", true), ("提交图预设", false)] {
+                if ui.button(label).clicked() {
+                    self.apply_layout_action(LayoutAction::Preset { worktree });
+                    ui.close_menu();
+                }
+            }
+            ui.menu_button("显示窗格", |ui| {
+                for pane in Pane::ALL {
+                    let mut visible = self.settings.layout.root.has(pane);
+                    if ui
+                        .add_enabled(
+                            self.can_toggle_pane(pane),
+                            egui::Checkbox::new(&mut visible, pane.title()),
+                        )
+                        .changed()
+                    {
+                        self.apply_layout_action(LayoutAction::Toggle(pane));
+                    }
+                }
+            });
+            ui.separator();
+            for (label, action) in [
+                ("保存布局到文件…", LayoutAction::Export),
+                ("从文件载入布局…", LayoutAction::Import),
+            ] {
+                if ui.button(label).clicked() {
+                    ui.close_menu();
+                    self.apply_layout_action(action);
                 }
             }
         })
@@ -156,11 +200,16 @@ impl Desk {
             self.reveal_pane(Pane::Commit);
         }
         let mut layout = self.settings.layout.clone();
-        let editing = ui
-            .data(|d| d.get_temp::<bool>(egui::Id::new("arrange-workbench")))
-            .unwrap_or(false);
+        let editing = self.arranging_layout;
         if editing {
-            ui.label("将窗格拖到另一窗格的上、下、左、右边缘，然后点击「完成排列」。");
+            let finish = if cfg!(target_os = "macos") {
+                "在「显示 → 布局」中选择「完成排列」"
+            } else {
+                "点击「完成排列」"
+            };
+            ui.label(format!(
+                "将窗格拖到另一窗格的上、下、左、右边缘，然后{finish}。"
+            ));
         }
         let mut edit = Edit::default();
         self.draw_node(

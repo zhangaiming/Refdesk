@@ -445,7 +445,10 @@ pub(crate) struct RebaseMessageEdit {
 pub(crate) struct Desk {
     #[cfg(windows)]
     pub window_chrome: Option<crate::window_chrome::WindowChrome>,
+    #[cfg(target_os = "macos")]
+    pub(crate) native_menu: Option<crate::macos_menu::NativeMenu>,
     pub settings: Settings,
+    pub(crate) arranging_layout: bool,
     pub(crate) hidden_output_layout: Option<crate::layout::Node>,
     pub themes: Vec<Theme>,
     pub active_theme: usize,
@@ -593,7 +596,10 @@ impl Desk {
         let mut desk = Self {
             #[cfg(windows)]
             window_chrome: crate::window_chrome::WindowChrome::install(creation, theme),
+            #[cfg(target_os = "macos")]
+            native_menu: None,
             settings,
+            arranging_layout: false,
             hidden_output_layout: None,
             themes,
             active_theme,
