@@ -236,6 +236,7 @@ fn tracking_controls(ui: &mut egui::Ui, dialog: &mut TrackingDialog) -> Option<O
             "",
         )?;
         ui.label(RichText::new(format!("目标分支 · {remote}/{branch}")).color(colors.muted));
+        ui.label(RichText::new("同时向该远端推送全部本地标签。").color(colors.muted));
         return Some(Operation::PushNewUpstream {
             branch: branch.clone(),
             remote: remote.to_owned(),

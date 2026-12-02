@@ -2000,6 +2000,8 @@ impl Operation {
     pub(crate) fn refresh_after_failure(&self) -> RefreshScope {
         if matches!(self, Self::Recover { .. } | Self::Pull { .. }) {
             RefreshScope::BOTH
+        } else if matches!(self, Self::Push | Self::PushNewUpstream { .. }) {
+            RefreshScope::HISTORY
         } else if self.requires_idle_worktree() || matches!(self, Self::DiscardFiles { .. }) {
             RefreshScope::STATUS
         } else {
@@ -2188,7 +2190,27 @@ impl Operation {
                 "拉取后仍有文件冲突。请检查工作树和 stash 列表。\n{stderr}\n{stdout}"
             );
         }
-        Ok(if stdout.is_empty() { stderr } else { stdout })
+        let mut message = if stdout.is_empty() { stderr } else { stdout };
+        let tag_args: &[&str] = match self {
+            Self::Push => &["push", "--tags"],
+            Self::PushNewUpstream { remote, .. } => &["push", "--tags", "--", remote],
+            _ => return Ok(message),
+        };
+        // A push with only --tags skips Git's default branch refspec selection.
+        let tags = output(root, tag_args, false)
+            .and_then(|out| {
+                let stderr = trim(&out.stderr);
+                let stdout = trim(&checked(out)?);
+                Ok(if stdout.is_empty() { stderr } else { stdout })
+            })
+            .context("分支推送已完成，标签推送失败")?;
+        if !tags.is_empty() {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            message.push_str(&tags);
+        }
+        Ok(message)
     }
 }
 
@@ -3578,13 +3600,14 @@ mod tests {
     }
 
     #[test]
-    fn tracking_push_publishes_only_the_confirmed_branch_to_the_chosen_remote() -> Result<()> {
+    fn tracking_push_publishes_the_confirmed_branch_and_tags_to_the_chosen_remote() -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let root = tracking_fixture(sandbox.path())?;
         let git = |args: &[&str]| checked(output(&root, args, false)?);
         let branch = "feature/新分支";
         let reference = format!("refs/heads/{branch}");
         git(&["branch", branch])?;
+        git(&["tag", "lightweight"])?;
         git(&["commit", "--allow-empty", "-m", "advance main"])?;
         git(&["push", "origin", &format!("refs/heads/main:{reference}")])?;
         let original = sandbox.path().join("bare remote.git");
@@ -3614,6 +3637,9 @@ mod tests {
         assert!(push("origin").is_err());
         assert_eq!(branch_upstream(&root, &reference)?, None);
         assert_eq!(remote_head(&original)?, before);
+        let tag = "refs/tags/lightweight";
+        assert!(run(&original, &["rev-parse", "--verify", tag]).is_err());
+        assert!(run(&chosen, &["rev-parse", "--verify", tag]).is_err());
 
         push("chosen")?;
         let upstream = format!("refs/remotes/chosen/{branch}");
@@ -3622,9 +3648,89 @@ mod tests {
             Some(upstream.as_str())
         );
         assert_eq!(remote_head(&chosen)?, git(&["rev-parse", "HEAD"])?);
+        assert_eq!(
+            run(&chosen, &["rev-parse", "--verify", tag])?,
+            git(&["rev-parse", tag])?
+        );
+        assert!(run(&chosen, &["rev-parse", "--verify", "refs/heads/main"]).is_err());
         assert_eq!(remote_head(&original)?, before);
+        assert!(run(&original, &["rev-parse", "--verify", tag]).is_err());
         assert!(tracking_options(&root, None)?.is_none());
         assert!(push("origin").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_push_preserves_the_configured_destination_and_publishes_all_tags() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = tracking_fixture(sandbox.path())?;
+        let git = |args: &[&str]| checked(output(&root, args, false)?);
+        let origin = sandbox.path().join("bare remote.git");
+        let release = sandbox.path().join("release remote.git");
+        checked(output(
+            sandbox.path(),
+            &["init", "--bare", "release remote.git"],
+            false,
+        )?)?;
+        git(&["branch", "--set-upstream-to=origin/main"])?;
+        git(&["remote", "add", "release", "../release remote.git"])?;
+        git(&["config", "branch.main.pushRemote", "release"])?;
+        git(&[
+            "config",
+            "remote.release.push",
+            "refs/heads/main:refs/heads/published",
+        ])?;
+        git(&["switch", "-c", "tagged-only"])?;
+        git(&["commit", "--allow-empty", "-m", "tagged-only"])?;
+        git(&["tag", "lightweight"])?;
+        git(&["tag", "-a", "annotated", "-m", "release tag"])?;
+        git(&["switch", "main"])?;
+        git(&["commit", "--allow-empty", "-m", "published"])?;
+
+        Operation::Push.execute(&root)?;
+
+        for (destination, source) in [
+            ("refs/heads/published", "HEAD"),
+            ("refs/tags/lightweight", "refs/tags/lightweight"),
+            ("refs/tags/annotated", "refs/tags/annotated"),
+        ] {
+            assert_eq!(
+                run(&release, &["rev-parse", "--verify", destination])?,
+                git(&["rev-parse", source])?,
+                "{destination}"
+            );
+            assert!(run(&origin, &["rev-parse", "--verify", destination]).is_err());
+        }
+        assert!(run(&release, &["rev-parse", "--verify", "refs/heads/main"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn push_reports_tag_rejection_after_updating_the_branch() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = tracking_fixture(sandbox.path())?;
+        let git = |args: &[&str]| checked(output(&root, args, false)?);
+        let remote = sandbox.path().join("bare remote.git");
+        let tag = "refs/tags/release";
+        git(&["branch", "--set-upstream-to=origin/main"])?;
+        git(&["tag", "release"])?;
+        git(&["push", "origin", tag])?;
+        let remote_tag = run(&remote, &["rev-parse", tag])?;
+        git(&["commit", "--allow-empty", "-m", "next release"])?;
+        git(&["tag", "-f", "release"])?;
+
+        let error = Operation::Push.execute(&root).unwrap_err();
+
+        assert!(format!("{error:#}").contains("分支推送已完成，标签推送失败"));
+        assert_eq!(
+            run(&remote, &["rev-parse", "refs/heads/main"])?,
+            git(&["rev-parse", "HEAD"])?
+        );
+        assert_eq!(run(&remote, &["rev-parse", tag])?, remote_tag);
+        assert_eq!(
+            Operation::Push.refresh_after_failure(),
+            RefreshScope::HISTORY
+        );
         Ok(())
     }
 

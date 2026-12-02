@@ -1919,7 +1919,7 @@ impl Desk {
                     root: path,
                     operation: Operation::Push,
                     title: "推送",
-                    question: "使用当前仓库的 Git 推送配置发送提交。".into(),
+                    question: "按当前仓库的 Git 配置推送分支，并推送全部本地标签。".into(),
                 });
             }
             Ok(Some(choices)) => {
