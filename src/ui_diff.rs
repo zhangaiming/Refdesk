@@ -240,3 +240,95 @@ fn paint_loading(ui: &egui::Ui, bounds: Rect) {
     }
     painter.galley(position, text, color);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::{Kind, Line, TextChanges, TextDocument};
+    use crate::ui_text::TextView;
+
+    #[test]
+    fn text_panel_positions_when_comparison_arrives_and_allows_scrolling_away() {
+        let changes = TextChanges {
+            lines: (1..=100)
+                .map(|n| Line {
+                    old: Some((n, format!("old {n}"))),
+                    new: Some((n, format!("new {n}"))),
+                    kind: if n == 65 { Kind::Replace } else { Kind::Equal },
+                })
+                .collect(),
+            added: 1,
+            removed: 1,
+            inline: Default::default(),
+        };
+        let doc = TextDocument::parse(b"pending source").unwrap();
+        for compact in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if compact {
+                egui::Visuals::light()
+            } else {
+                egui::Visuals::dark()
+            });
+            let mut view = TextView::default();
+            let mut changes_only = compact;
+            let mut frame = |ready, events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), Vec2::new(800., 340.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            view.show_text(
+                                ui,
+                                [Side::Ready(&doc), Side::Ready(&doc)],
+                                if ready { Some(&changes) } else { None },
+                                &mut Panel {
+                                    changes_only: &mut changes_only,
+                                    full_value: &mut None,
+                                    raw_button: None,
+                                    toggle_raw: false,
+                                },
+                            );
+                        });
+                    },
+                )
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(text) if s.clip_rect.contains(text.pos) => {
+                        Some(text.galley.job.text.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+            };
+            frame(false, vec![]);
+            let rows = frame(true, vec![]);
+            assert!(rows.iter().any(|s| s == "new 65"));
+            assert!(rows.iter().any(|s| s == "old 65"));
+            assert!(rows.iter().any(|s| s == "new 60"));
+            if compact {
+                assert!(rows.iter().any(|s| s == "new 70"));
+                assert!(!rows.iter().any(|s| s == "new 71"));
+            } else {
+                frame(
+                    true,
+                    vec![
+                        egui::Event::PointerMoved(pos2(200., 150.)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0., 2000.),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                for _ in 0..60 {
+                    frame(true, vec![]);
+                }
+                assert!(frame(true, vec![]).iter().any(|s| s == "new 1"));
+            }
+        }
+    }
+}

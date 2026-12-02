@@ -15,6 +15,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+const CONTEXT_LINES: usize = 5;
 const TEXT_ROW_HEIGHT: f32 = 20.0;
 
 #[derive(Clone, Copy, Default)]
@@ -47,16 +48,26 @@ impl TextDiffNavigation {
 fn text_diff_rows(lines: &[Line], changes_only: bool) -> (Vec<usize>, Vec<usize>) {
     let mut indices = Vec::with_capacity(lines.len());
     let mut changes = Vec::new();
-    let mut in_change = false;
-    for (index, line) in lines.iter().enumerate() {
-        let changed = line.kind != Kind::Equal;
-        if changed && !in_change {
+    let mut start = 0;
+    for run in lines.chunk_by(|a, b| (a.kind == Kind::Equal) == (b.kind == Kind::Equal)) {
+        let end = start + run.len();
+        if run[0].kind != Kind::Equal {
             changes.push(indices.len());
+            indices.extend(start..end);
+        } else if !changes_only {
+            indices.extend(start..end);
+        } else {
+            let head_end = if start > 0 {
+                (start + CONTEXT_LINES).min(end)
+            } else {
+                start
+            };
+            indices.extend(start..head_end);
+            if end < lines.len() {
+                indices.extend(head_end.max(end.saturating_sub(CONTEXT_LINES))..end);
+            }
         }
-        if changed || !changes_only {
-            indices.push(index);
-        }
-        in_change = changed;
+        start = end;
     }
     (indices, changes)
 }
@@ -65,6 +76,7 @@ fn text_diff_rows(lines: &[Line], changes_only: bool) -> (Vec<usize>, Vec<usize>
 pub(crate) struct TextView {
     navigation: TextDiffNavigation,
     scroll_version: u64,
+    positioned: bool,
     rows: Option<TextRows>,
 }
 
@@ -172,6 +184,7 @@ impl TextView {
             if response.changed() {
                 self.navigation = TextDiffNavigation::default();
                 self.scroll_version += 1;
+                self.positioned = false;
                 jump = None;
                 if let Some(changes) = changes {
                     self.update_rows(changes, *changes_only);
@@ -196,12 +209,21 @@ impl TextView {
                 .unwrap_or_default();
             let rows = self.rows.as_ref();
             let count = rows.map_or(raw_count, |rows| rows.indices.len());
+            if !self.positioned
+                && let Some(rows) = rows
+            {
+                jump = jump.or_else(|| rows.blocks.first().copied());
+                self.positioned = true;
+            }
             let focus = jump.or(self.navigation.focus);
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(("text-diff", self.scroll_version))
                 .auto_shrink([false, false]);
             if let Some(row) = jump {
-                scroll = scroll.vertical_scroll_offset(row as f32 * TEXT_ROW_HEIGHT);
+                let visible_rows = (body.height() / TEXT_ROW_HEIGHT) as usize;
+                let lead = CONTEXT_LINES.min(visible_rows.saturating_sub(1) / 2);
+                scroll = scroll
+                    .vertical_scroll_offset(row.saturating_sub(lead) as f32 * TEXT_ROW_HEIGHT);
             }
             let mut value = None;
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -445,7 +467,27 @@ mod tests {
             text_diff_rows(&lines, false),
             ((0..6).collect(), vec![1, 4])
         );
-        assert_eq!(text_diff_rows(&lines, true), (vec![1, 2, 4], vec![0, 2]));
+        assert_eq!(text_diff_rows(&lines, true), ((0..6).collect(), vec![1, 4]));
+    }
+
+    #[test]
+    fn compact_diff_limits_context_and_keeps_every_changed_line() {
+        let lines: Vec<_> = (0..64)
+            .map(|i| Line {
+                old: None,
+                new: None,
+                kind: match i {
+                    10..=23 => Kind::Add,
+                    29 => Kind::Replace,
+                    50 => Kind::Remove,
+                    _ => Kind::Equal,
+                },
+            })
+            .collect();
+        let (rows, blocks) = text_diff_rows(&lines, true);
+        assert_eq!(rows, (5..35).chain(45..56).collect::<Vec<_>>());
+        assert_eq!(blocks, [5, 24, 35]);
+        assert!(text_diff_rows(&lines[..10], true).0.is_empty());
     }
 
     #[test]
