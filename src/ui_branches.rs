@@ -283,7 +283,12 @@ impl BranchView<'_> {
                         self.action = Some(BranchAction::SetUpstream(reference.name.clone()));
                         ui.close_menu();
                     }
-                    if ui.button("复制分支或标签名").clicked() {
+                    let copy_label = if reference.name.starts_with("refs/tags/") {
+                        "复制标签名"
+                    } else {
+                        "复制分支名"
+                    };
+                    if ui.button(copy_label).clicked() {
                         ui.ctx().copy_text(label.to_owned());
                         ui.close_menu();
                     }
