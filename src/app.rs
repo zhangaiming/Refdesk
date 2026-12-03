@@ -81,6 +81,7 @@ pub(crate) struct Repository {
     pub history_error: Option<String>,
     pub filter: HistoryScope,
     history_viewport: Range<usize>,
+    search_viewport: Option<Vec<usize>>,
     history_pending_window: Option<Range<usize>>,
     history_failed_window: Option<Range<usize>>,
     history_cancel: Option<Arc<AtomicBool>>,
@@ -923,6 +924,7 @@ impl Desk {
             state.history.is_some(),
             state.status.is_some(),
         ));
+        state.search_viewport = None;
         state.history_viewport = 0..2;
         if let Some(edit) = &mut state.rebase_message {
             edit.focus = true;
@@ -1040,6 +1042,7 @@ impl Desk {
                 ..Repository::default()
             });
         if state.history_viewport.is_empty() {
+            state.search_viewport = None;
             state.history_viewport = 0..2;
         }
         let canceled = Arc::new(AtomicBool::new(false));
@@ -1262,6 +1265,7 @@ impl Desk {
             HistoryScope::Selected(refs) => ("selected", refs.len()),
         };
         self.settings.branch_selection.insert(path.clone(), filter);
+        state.search_viewport = None;
         state.history_viewport = 0..2;
         self.graph_reset += 1;
         self.search_row = None;
@@ -1274,6 +1278,7 @@ impl Desk {
         ctx: &egui::Context,
         range: Range<usize>,
         near_end: bool,
+        wanted: Option<Vec<usize>>,
     ) {
         let Some(path) = self.active.clone() else {
             return;
@@ -1284,11 +1289,25 @@ impl Desk {
         let Some(history) = &mut state.history else {
             return;
         };
-        history.pages.retain(|page, _| range.contains(page));
+        if state.search_viewport != wanted {
+            state.history_failed_window = None;
+        }
+        state.search_viewport.clone_from(&wanted);
+        history.pages.retain(|page, _| {
+            wanted.as_ref().map_or_else(
+                || range.contains(page),
+                |pages| pages.binary_search(page).is_ok(),
+            )
+        });
         let summary = history.summary;
         let extend = near_end && summary.has_more && state.history_error.is_none();
-        let missing = (range.start..range.end.min(summary.page_count()))
-            .any(|page| !history.pages.contains_key(&page));
+        let missing = wanted.as_ref().map_or_else(
+            || {
+                (range.start..range.end.min(summary.page_count()))
+                    .any(|page| !history.pages.contains_key(&page))
+            },
+            |pages| pages.iter().any(|page| !history.pages.contains_key(page)),
+        );
         if state.history_busy
             || state.history_failed_window.as_ref() == Some(&range)
             || !(extend || missing)
@@ -1322,7 +1341,10 @@ impl Desk {
                     } else {
                         summary
                     };
-                    let pages = cache.window(range, summary, pages)?;
+                    let pages = match wanted {
+                        Some(pages_needed) => cache.sparse_window(&pages_needed, pages)?,
+                        None => cache.window(range, summary, pages)?,
+                    };
                     tracing::debug!(
                         worktree = log.worktree,
                         request,
@@ -1380,6 +1402,20 @@ impl Desk {
         direction: Option<SearchDirection>,
     ) {
         if query.is_empty() {
+            if self.history_search.is_some() {
+                let generation = self
+                    .state()
+                    .and_then(|s| s.history.as_ref())
+                    .map(|h| h.generation);
+                self.scroll_to = match &self.selection {
+                    Selection::Commit {
+                        right_position: Some((g, row)),
+                        ..
+                    } if Some(*g) == generation => Some(*row),
+                    _ => self.search_row,
+                };
+                self.search_row = None;
+            }
             self.cancel_history_search();
             return;
         }
@@ -2682,9 +2718,12 @@ impl Desk {
                             let active = self.active.as_ref() == Some(&path);
                             history.cache.set_active(active);
                             if active {
-                                history
-                                    .pages
-                                    .retain(|page, _| state.history_viewport.contains(page));
+                                history.pages.retain(|page, _| {
+                                    state.search_viewport.as_ref().map_or_else(
+                                        || state.history_viewport.contains(page),
+                                        |pages| pages.binary_search(page).is_ok(),
+                                    )
+                                });
                             } else {
                                 history.pages.clear();
                                 let cache = Arc::clone(&history.cache);

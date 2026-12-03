@@ -1,7 +1,7 @@
 use crate::app::{CommitClick, Desk, Dialog, Selection};
 use crate::git::{Area, Commit, History, HistoryScope, Operation, PAGE, Reference, TrackingState};
 use crate::graph::{GraphRow, Span};
-use crate::history::{Row, SearchDirection, matches_search};
+use crate::history::{Row, SearchDirection};
 use crate::theme;
 use crate::ui::{
     CONTROL_HEIGHT, DETAIL_SIZE, MULTI_SELECT_MODIFIER, ROW, centered_baseline, click_modifiers,
@@ -48,6 +48,9 @@ impl Desk {
         let id = ui.make_persistent_id("find-commit");
         let shortcut = self.dialog.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        let exit_search = !self.search.is_empty()
+            && self.dialog.is_none()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let working = self.state().map(|state| state.changes().len());
         let scope = self
             .state()
@@ -109,7 +112,7 @@ impl Desk {
                 if shortcut {
                     edit.request_focus();
                 }
-                if edit.changed() {
+                if edit.changed() && !self.search.trim().is_empty() {
                     self.search_row = None;
                     next = true;
                 }
@@ -135,6 +138,9 @@ impl Desk {
         });
         if clear_filter {
             self.filter(ctx, HistoryScope::Head);
+        }
+        if head || exit_search {
+            self.search.clear();
         }
         let query = self.search.trim().to_lowercase();
         let direction = if previous {
@@ -170,21 +176,26 @@ impl Desk {
         let today = Local::now().date_naive();
         ctx.request_repaint_after(Duration::from_secs(60));
         let baseline_offset = centered_baseline(ui.painter(), FontId::proportional(SUBJECT_SIZE));
+        let filtered = !query.is_empty();
+        let matches = self.graph_matches();
         let rows = summary.loaded;
+        let display_len = if filtered { matches.len() } else { rows + 1 };
         let mut click = None;
         let mut missing_rows = false;
         let scroll = ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut scroll = egui::ScrollArea::vertical()
-                .id_salt(("commit-list", self.graph_reset))
+                .id_salt(("commit-list", self.graph_reset, filtered))
                 .max_height((ui.available_height() - 27.0).max(20.0))
                 .auto_shrink([false, false]);
-            if let Some(index) = scroll_to {
+            let offset = scroll_to.and_then(|index| if filtered { matches.binary_search(&index).ok() } else {Some(index + 1)});
+            if let Some(index) = offset {
                 scroll = scroll.vertical_scroll_offset(index as f32 * ROW);
             }
-            scroll.show_rows(ui, ROW, rows + 1, |ui, visible| {
+            scroll.show_rows(ui, ROW, display_len, |ui, visible| {
                 let mut missing_label = false;
-                for index in visible {
+                for displayed in visible {
+                    let index = if filtered { matches[displayed] + 1 } else { displayed };
                     let cached = index.checked_sub(1).and_then(|row| history?.row(row));
                     let (id, rect) = ui.allocate_space(Vec2::new(width, ROW));
                     let id = cached.map_or(id, |cached| {
@@ -324,9 +335,9 @@ impl Desk {
                         }
                         Selection::Worktree => false,
                     };
-                    let matched = !query.is_empty() && matches_search(commit, history, &query);
+                    let matched = filtered && self.search_row == Some(index - 1);
                     row_fill(ui, rect, selected, &response, matched);
-                    if let Some(head) = head_index
+                    if !filtered && let Some(head) = head_index
                         && index <= head + 1
                     {
                         let x = rect.left() + GRAPH_INSET;
@@ -340,15 +351,21 @@ impl Desk {
                         };
                         worktree_link(ui, pos2(x, rect.top()), end);
                     }
-                    draw_rails(
-                        ui,
-                        rect,
-                        graph_width,
-                        lanes,
-                        graph,
-                        commit.parents.len() > 1,
-                        history.head.as_ref() == Some(&commit.id),
-                    );
+                    // Only continue a rail across adjacent rows in the original graph.
+                    let mut edges = rect;
+                    if filtered {
+                        if displayed == 0 || matches[displayed - 1] + 1 != index - 1 {
+                            edges.min.y = rect.center().y;
+                        }
+                        if matches.get(displayed + 1) != Some(&index) {
+                            edges.max.y = rect.center().y;
+                        }
+                    }
+                    if edges.height() > 0.0 {
+                        draw_edges(ui, rect, graph_width, lanes, graph, edges);
+                    }
+                    draw_node(ui, rect, graph_width, lanes, graph,
+                        commit.parents.len() > 1, history.head.as_ref() == Some(&commit.id));
                     draw_commit(
                         ui,
                         rect,
@@ -356,7 +373,7 @@ impl Desk {
                         history,
                         cached,
                         today,
-                        !query.is_empty() && !matched && !selected,
+                        false,
                     );
                     if response.clicked() {
                         let modifiers = click_modifiers(&response);
@@ -493,7 +510,20 @@ impl Desk {
         let last = ((bottom / ROW).ceil() as usize)
             .saturating_sub(1)
             .max(first);
-        let pages = (first / PAGE).saturating_sub(1)..(last / PAGE + 2);
+        let wanted = filtered.then(|| {
+            let mut pages: Vec<_> = matches
+                [first.min(matches.len())..(last + 3).min(matches.len())]
+                .iter()
+                .map(|i| i / PAGE)
+                .collect();
+            pages.dedup();
+            pages
+        });
+        let pages = if filtered {
+            0..2
+        } else {
+            (first / PAGE).saturating_sub(1)..(last / PAGE + 2)
+        };
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -502,7 +532,7 @@ impl Desk {
                 } else {
                     match self.history_search_result() {
                         Some(Ok(_)) if self.graph_search_exhausted() => "没有更多匹配的提交".into(),
-                        Some(Ok(_)) => format!("已找到 {} 条匹配提交", self.graph_matches().len()),
+                        Some(Ok(_)) => format!("已显示 {} 条匹配提交", matches.len()),
                         Some(Err(error)) => format!("搜索失败：{error}"),
                         None if rows == 0 => "0 / 0 条匹配".into(),
                         None => "搜索中…".into(),
@@ -530,11 +560,21 @@ impl Desk {
             missing_rows,
         );
         self.scroll_to = None;
-        self.request_history_window(ctx, pages, remaining <= HISTORY_PREFETCH_DISTANCE);
+        self.request_history_window(
+            ctx,
+            pages,
+            !filtered && remaining <= HISTORY_PREFETCH_DISTANCE,
+            wanted,
+        );
         match click {
             Some(Click::Worktree) => self.choose_worktree(),
             Some(Click::CommitWorktree) => self.focus_worktree_commit(ctx),
-            Some(Click::Commit(row, commit, mode)) => self.choose_commit(ctx, row, commit, mode),
+            Some(Click::Commit(row, commit, mode)) => {
+                if filtered {
+                    self.search_row = Some(row);
+                }
+                self.choose_commit(ctx, row, commit, mode);
+            }
             Some(Click::CopyId(id)) => self.copy_commit_id(ctx, id),
             Some(Click::CopyMessage(id)) => self.copy_commit_message(ctx, id),
             Some(Click::Dialog(dialog)) => self.dialog = Some(dialog),
@@ -715,6 +755,11 @@ fn draw_rails(
     merge: bool,
     head: bool,
 ) {
+    draw_edges(ui, rect, width, lanes, graph, rect);
+    draw_node(ui, rect, width, lanes, graph, merge, head);
+}
+
+fn draw_edges(ui: &egui::Ui, rect: Rect, width: f32, lanes: usize, graph: &GraphRow, edges: Rect) {
     let colors = theme::palette(ui.ctx());
     let gap = lane_gap(width, lanes);
     let x = |lane: usize| lane_x(rect, width, lanes, lane);
@@ -725,7 +770,7 @@ fn draw_rails(
     };
     let painter = ui.painter().with_clip_rect(Rect::from_x_y_ranges(
         rect.left()..=(rect.left() + width),
-        ui.clip_rect().y_range(),
+        ui.clip_rect().intersect(edges).y_range(),
     ));
     let stroke_width = (gap * 0.4).clamp(0.75, 1.6);
     for rail in &graph.rails {
@@ -749,7 +794,21 @@ fn draw_rails(
             ));
         }
     }
-    let point = pos2(x(graph.lane), rect.center().y);
+}
+
+fn draw_node(
+    ui: &egui::Ui,
+    rect: Rect,
+    width: f32,
+    lanes: usize,
+    graph: &GraphRow,
+    merge: bool,
+    head: bool,
+) {
+    let gap = lane_gap(width, lanes);
+    let colors = theme::palette(ui.ctx());
+    let painter = ui.painter();
+    let point = pos2(lane_x(rect, width, lanes, graph.lane), rect.center().y);
     let radius = (gap * 0.36).clamp(1.15, 3.25);
     let color = colors.lane(graph.color);
     if head {

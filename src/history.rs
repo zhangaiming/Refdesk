@@ -187,6 +187,16 @@ impl HistoryCache {
         Ok(pages)
     }
 
+    pub fn sparse_window(&self, wanted: &[usize], mut pages: Pages) -> Result<Pages> {
+        pages.retain(|page, _| wanted.binary_search(page).is_ok());
+        for &page in wanted {
+            if let std::collections::btree_map::Entry::Vacant(entry) = pages.entry(page) {
+                entry.insert(Arc::new(self.read_page(page)?));
+            }
+        }
+        Ok(pages)
+    }
+
     fn write_page(&self, page: usize, rows: &[Row]) -> Result<()> {
         let mut output = BufWriter::new(File::create(self.dir.path().join(page.to_string()))?);
         serde_json::to_writer(&mut output, rows)?;
@@ -411,6 +421,119 @@ mod tests {
         let exact = HistoryCache::open(repo.path(), &scope, false)?.load_through(1, &canceled)?;
         assert_eq!(exact.loaded, PAGE);
         assert!(!exact.has_more);
+        Ok(())
+    }
+
+    #[test]
+    fn graph_search_collapses_rows_and_restores_selection() -> Result<()> {
+        use crate::app::{CommitClick, Desk};
+        use eframe::egui;
+        use std::time::Duration;
+        const CHILD: &str = "REFDESK_GRAPH_SEARCH_UI_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "history::tests::graph_search_collapses_rows_and_restores_selection",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("REFDESK_CONFIG", config.path().join("settings.json"))
+                .output()?;
+            return checked(output).map(|_| ());
+        }
+        let repo = tempfile::tempdir()?;
+        make_history(repo.path())?;
+        let ctx = egui::Context::default();
+        let mut desk = Desk::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            vec![repo.path().into()],
+            false,
+            Instant::now(),
+        );
+        let frame = |desk: &mut Desk, events| {
+            desk.events(&ctx);
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| desk.history_panel(ui, ctx));
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => {
+                        Some(t.galley.job.text.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let wait = |desk: &mut Desk, text: &str| -> Result<Vec<String>> {
+            let started = Instant::now();
+            loop {
+                let labels = frame(desk, vec![]);
+                if labels.iter().any(|s| s == text) {
+                    return Ok(labels);
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "missing {text}, got {labels:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(&mut desk, "main history")?;
+        desk.search = "checkpoint".into();
+        ctx.set_visuals(egui::Visuals::light());
+        let labels = wait(&mut desk, "checkpoint merge")?;
+        assert!(!labels.iter().any(|s| s == "main history"));
+        desk.request_history_search(&ctx, "checkpoint", Some(SearchDirection::Next));
+        let labels = wait(&mut desk, "checkpoint root")?;
+        assert!(labels.iter().any(|s| s == "checkpoint merge"));
+        assert!(!labels.iter().any(|s| s == "main history"));
+        assert_eq!(desk.graph_matches(), &[0, MAIN_COMMITS]);
+        assert_eq!(
+            desk.state().unwrap().history.as_ref().unwrap().pages.len(),
+            2
+        );
+        let root_commit = desk
+            .state()
+            .unwrap()
+            .history
+            .as_ref()
+            .unwrap()
+            .row(MAIN_COMMITS)
+            .unwrap()
+            .commit
+            .clone();
+        desk.choose_commit(&ctx, MAIN_COMMITS, root_commit, CommitClick::Single);
+        desk.request_history_search(&ctx, "checkpoint", Some(SearchDirection::Previous));
+        assert_eq!(desk.search_row, Some(0));
+        ctx.set_visuals(egui::Visuals::dark());
+        frame(
+            &mut desk,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(desk.search.is_empty());
+        let labels = wait(&mut desk, "checkpoint root")?;
+        assert!(labels.iter().any(|s| s == "main history"));
+        assert!(!labels.iter().any(|s| s == "checkpoint merge"));
         Ok(())
     }
 
