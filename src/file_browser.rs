@@ -375,39 +375,83 @@ impl PathLog {
     }
 }
 
+pub(crate) enum DirectoryAction {
+    Open(std::path::PathBuf),
+    History(String),
+}
+
+impl DirectoryAction {
+    pub fn run(self, desk: &mut Desk, ctx: &egui::Context) {
+        match self {
+            Self::History(path) => desk.show_path_log(ctx, path, true),
+            Self::Open(path) => {
+                if let Err(error) = crate::desktop::Action::Open.run(&path) {
+                    desk.tell(format!("无法打开 {}：{error}", path.display()), true);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct DirectoryMenu<'a> {
+    root: Option<&'a std::path::Path>,
+    pub action: Option<DirectoryAction>,
+}
+
+impl<'a> DirectoryMenu<'a> {
+    pub fn new(root: Option<&'a std::path::Path>) -> Self {
+        Self { root, action: None }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, directory: &str) {
+        let local = self
+            .root
+            .map(|root| root.join(directory))
+            .filter(|p| p.is_dir());
+        if ui
+            .add_enabled(local.is_some(), egui::Button::new("文件管理器"))
+            .on_disabled_hover_text("工作树中没有此目录")
+            .clicked()
+            && let Some(path) = local
+        {
+            self.action = Some(DirectoryAction::Open(path));
+            ui.close_menu();
+        }
+        if ui.button("查看历史").clicked() {
+            self.action = Some(DirectoryAction::History(directory.to_owned()));
+            ui.close_menu();
+        }
+    }
+}
+
 fn directory_rows(
     ui: &mut egui::Ui,
     dirs: &BTreeMap<String, Vec<String>>,
     parent: &str,
     selected: &mut String,
-    history: &mut Option<String>,
+    menu: &mut DirectoryMenu,
 ) {
     let Some(children) = dirs.get(parent) else {
         return;
     };
     for path in children {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let label = |ui: &mut egui::Ui, selected: &mut String, history: &mut Option<String>| {
+        let label = |ui: &mut egui::Ui, selected: &mut String, menu: &mut DirectoryMenu| {
             let response = ui.selectable_label(selected == path, name);
             if response.clicked() {
                 selected.clone_from(path);
             }
-            response.context_menu(|ui| {
-                if ui.button("查看历史").clicked() {
-                    *history = Some(path.clone());
-                    ui.close_menu();
-                }
-            });
+            response.context_menu(|ui| menu.show(ui, path));
         };
         if dirs.contains_key(path) {
             let id = ui.make_persistent_id(("dir", path));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-                .show_header(ui, |ui| label(ui, selected, history))
-                .body(|ui| directory_rows(ui, dirs, path, selected, history));
+                .show_header(ui, |ui| label(ui, selected, menu))
+                .body(|ui| directory_rows(ui, dirs, path, selected, menu));
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(ui.spacing().indent);
-                label(ui, selected, history);
+                label(ui, selected, menu);
             });
         }
     }
@@ -419,7 +463,7 @@ impl Desk {
         self.prepare_browser(ctx, true);
         self.browser.progress(ui);
         let mut folder = self.browser.folder.clone();
-        let mut history = None;
+        let mut menu = DirectoryMenu::new(self.active.as_deref());
         let root_label = if self.browser.options.recursive {
             "整个仓库"
         } else {
@@ -429,24 +473,19 @@ impl Desk {
         if root.clicked() {
             folder.clear();
         }
-        root.context_menu(|ui| {
-            if ui.button("查看历史").clicked() {
-                history = Some(String::new());
-                ui.close_menu();
-            }
-        });
+        root.context_menu(|ui| menu.show(ui, ""));
         if let Some(paths) = &self.browser.paths {
             egui::ScrollArea::both()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.push_id(&self.active, |ui| {
-                        directory_rows(ui, &paths.dirs, "", &mut folder, &mut history)
+                        directory_rows(ui, &paths.dirs, "", &mut folder, &mut menu)
                     });
                 });
         }
         self.browser.set_folder(folder);
-        if let Some(path) = history {
-            self.show_path_log(ctx, path, true);
+        if let Some(action) = menu.action {
+            action.run(self, ctx);
         }
     }
     pub(crate) fn path_log_window(&mut self, ctx: &egui::Context) {
@@ -520,6 +559,65 @@ mod tests {
             right_gitlink: false,
         }
     }
+    #[test]
+    fn directory_menu_opens_only_the_clicked_local_directory() -> anyhow::Result<()> {
+        let repo = tempfile::tempdir()?;
+        std::fs::create_dir(repo.path().join("目录 A"))?;
+        std::fs::write(repo.path().join("file"), b"")?;
+        for theme in crate::theme::Theme::load(repo.path()) {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            for (path, available) in [
+                ("", true),
+                ("目录 A", true),
+                ("missing", false),
+                ("file", false),
+            ] {
+                let mut menu = DirectoryMenu::new(Some(repo.path()));
+                let mut frame = |events| {
+                    ctx.run(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| menu.show(ui, path));
+                        },
+                    )
+                };
+                let output = frame(vec![]);
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == "文件管理器" => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .expect("file manager menu item");
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                match menu.action {
+                    Some(DirectoryAction::Open(target)) => {
+                        assert!(available);
+                        assert_eq!(target, repo.path().join(path));
+                    }
+                    None => assert!(!available),
+                    Some(DirectoryAction::History(_)) => panic!("unexpected history action"),
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fuzzy_abbreviations_rank_matches_and_respect_scope_and_sort() {
         let mut browser = Browser {
@@ -937,6 +1035,7 @@ mod tests {
             find(&mut desk, "打开", false);
             find(&mut desk, "打开文件管理器", false);
         }
+        find(&mut desk, "文件管理器", false);
         let log = find(&mut desk, "查看历史", false);
         click(&mut desk, log, PointerButton::Primary);
         assert_eq!(desk.browser.log.as_ref().unwrap().path, "docs/notes.txt");

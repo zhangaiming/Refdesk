@@ -1,5 +1,6 @@
 use crate::app::{Desk, Dialog, FileSelection, Selection};
 use crate::desktop::TRASH_NAME;
+use crate::file_browser::DirectoryMenu;
 use crate::git::{Area, Change, Operation};
 use crate::theme;
 use crate::ui::{
@@ -722,12 +723,11 @@ impl Desk {
             if scope.clicked() {
                 self.browser.set_folder(String::new());
             }
-            scope.context_menu(|ui| {
-                if ui.button("查看历史").clicked() {
-                    self.show_path_log(ctx, self.browser.folder.clone(), true);
-                    ui.close_menu();
-                }
-            });
+            let mut menu = DirectoryMenu::new(self.active.as_deref());
+            scope.context_menu(|ui| menu.show(ui, &self.browser.folder));
+            if let Some(action) = menu.action {
+                action.run(self, ctx);
+            }
         }
         let query_changed = ui
             .add(
@@ -803,6 +803,7 @@ impl Desk {
         let status_busy =
             state.is_some_and(|state| state.status_busy && state.rebase_message.is_none());
         let mut log_path = None;
+        let mut directory_menu = DirectoryMenu::new(self.active.as_deref());
         let mut desktop_action = None;
         let mut app_action = None;
         let mut folder_choice = None;
@@ -1061,10 +1062,7 @@ impl Desk {
                                 folder_choice = Some(directory.to_owned());
                             }
                             directory_response.context_menu(|ui| {
-                                if ui.button("查看历史").clicked() {
-                                    log_path = Some((directory.to_owned(), true));
-                                    ui.close_menu();
-                                }
+                                directory_menu.show(ui, directory);
                             });
                             name_width = text_width - directory_size;
                         }
@@ -1199,10 +1197,7 @@ impl Desk {
                                         folder_choice = Some(directory.to_owned());
                                         ui.close_menu();
                                     }
-                                    if ui.button("查看历史").clicked() {
-                                        log_path = Some((directory.to_owned(), true));
-                                        ui.close_menu();
-                                    }
+                                    directory_menu.show(ui, directory);
                                 });
                             }
                             if let Some(target) = self.file_chat_target
@@ -1327,6 +1322,9 @@ impl Desk {
         if let Some(area) = select_all {
             select_file_rows(entries, area, selection);
             ctx.request_repaint();
+        }
+        if let Some(action) = directory_menu.action {
+            action.run(self, ctx);
         }
         if let Some((app, path)) = app_action
             && let Err(error) = app.launch(&path)
