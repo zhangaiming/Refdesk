@@ -1,12 +1,14 @@
 """Publish the two verified tag builds and atomically advance the COS update feed."""
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from urllib.request import Request, urlopen
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -112,21 +114,47 @@ def public_download(key):
     return urlopen(request, timeout=60)
 
 
-def publish_package(cos, package):
-    with package["path"].open("rb") as source:
+def upload_package(cos, package):
+    target = {"Bucket": BUCKET, "Key": package["key"]}
+    upload = cos.create_multipart_upload(
+        **target, ACL="public-read", ContentType=package["mime"],
+        CacheControl="public, max-age=31536000, immutable",
+    )
+    target["UploadId"] = upload["UploadId"]
+    part_size = 1024 * 1024
+
+    def send_part(number):
+        with package["path"].open("rb") as source:
+            source.seek((number - 1) * part_size)
+            data = source.read(part_size)
+        for attempt in range(3):
+            try:
+                result = cos.upload_part(**target, PartNumber=number, Body=data, EnableMD5=True)
+                return {"PartNumber": number, "ETag": result["ETag"]}
+            except CosServiceError as error:
+                if error.get_error_code() != "UserNetworkTooSlow" or attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+
+    try:
+        count = (package["size"] + part_size - 1) // part_size
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            parts = list(workers.map(send_part, range(1, count + 1)))
+        cos.complete_multipart_upload(**target, MultipartUpload={"Part": parts}, ForbidOverwrite="true")
+    except Exception:
         try:
-            cos.put_object(
-                Bucket=BUCKET,
-                Key=package["key"],
-                Body=source,
-                ACL="public-read",
-                ContentType=package["mime"],
-                CacheControl="public, max-age=31536000, immutable",
-                ForbidOverwrite="true",
-            )
-        except CosServiceError as error:
-            if error.get_error_code() != "FileAlreadyExists":
-                raise
+            cos.abort_multipart_upload(**target)
+        except Exception as cleanup_error:
+            print(f"COS 分块上传清理失败：{cleanup_error}", file=sys.stderr)
+        raise
+
+
+def publish_package(cos, package):
+    try:
+        upload_package(cos, package)
+    except CosServiceError as error:
+        if error.get_error_code() != "FileAlreadyExists":
+            raise
     with public_download(package["key"]) as source:
         digest = hashlib.sha256()
         remaining = package["size"]
