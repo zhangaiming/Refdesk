@@ -32,6 +32,7 @@ tempfile = "3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "time"] }
+unicode-segmentation = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -2218,6 +2218,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ttf-parser",
+ "unicode-segmentation",
  "ureq",
  "windows",
  "windows-sys 0.61.2",

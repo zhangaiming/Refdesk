@@ -375,7 +375,7 @@ fn code(
     let x = rect.left() + 54.0;
     let content = Rect::from_min_max(pos2(x, rect.top()), rect.max);
     let inline_background = change.map_or(Color32::TRANSPARENT, |(change, _)| {
-        change.background.lerp_to_gamma(change.border, 0.26)
+        change.background.lerp_to_gamma(change.border, 0.62)
     });
     let painter = ui
         .painter()

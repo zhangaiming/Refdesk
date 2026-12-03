@@ -223,7 +223,7 @@ pub(crate) fn compare_text(
     }
 }
 
-const MAX_INLINE_LINE_BYTES: usize = 1024;
+const MAX_INLINE_EDIT_BYTES: usize = 1024;
 
 fn inline_changes(
     lines: &[Line],
@@ -235,12 +235,11 @@ fn inline_changes(
         if line.kind != Kind::Replace {
             continue;
         }
-        if cancel.requested() || Instant::now() >= deadline {
+        if cancel.requested() {
             break;
         }
         if let (Some((_, old)), Some((_, new))) = (&line.old, &line.new)
             && let Some(changes) = inline_line(old, new, deadline)
-            && Instant::now() < deadline
         {
             inline.insert(index, changes);
         }
@@ -249,15 +248,45 @@ fn inline_changes(
 }
 
 fn inline_line(old: &str, new: &str, deadline: Instant) -> Option<InlineChanges> {
-    if old == new || old.len().max(new.len()) > MAX_INLINE_LINE_BYTES {
+    use unicode_segmentation::UnicodeSegmentation;
+    if old == new {
         return None;
+    }
+    let prefix: usize = old
+        .graphemes(true)
+        .zip(new.graphemes(true))
+        .take_while(|(a, b)| a == b)
+        .map(|(part, _)| part.len())
+        .sum();
+    let suffix: usize = old[prefix..]
+        .graphemes(true)
+        .rev()
+        .zip(new[prefix..].graphemes(true).rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(part, _)| part.len())
+        .sum();
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let common_context = old[..prefix]
+        .chars()
+        .chain(old[old_end..].chars())
+        .any(|ch| !ch.is_whitespace());
+    let (old, new) = (&old[prefix..old_end], &new[prefix..new_end]);
+    if old.len().max(new.len()) > MAX_INLINE_EDIT_BYTES
+        || Instant::now() >= deadline
+        || old.is_empty()
+        || new.is_empty()
+    {
+        return common_context.then(|| {
+            [old_end, new_end]
+                .map(|end| (prefix < end).then_some(prefix..end).into_iter().collect())
+        });
     }
     let diff = TextDiff::configure()
         .deadline(deadline)
         .diff_graphemes(old, new);
     let mut changes: InlineChanges = Default::default();
-    let mut offsets = [0; 2];
-    let mut common_text = false;
+    let mut offsets = [prefix; 2];
+    let mut common_text = common_context;
     let slices = [diff.old_slices(), diff.new_slices()];
     for op in diff.ops() {
         for (side, range) in [op.old_range(), op.new_range()].into_iter().enumerate() {
@@ -661,7 +690,13 @@ mod tests {
         assert_eq!(slices("timeout = 60", added), ["6"]);
         assert!(inline_line("old", "NEW", deadline).is_none());
         assert!(inline_line("same", "same", deadline).is_none());
-        assert!(inline_line(&"a".repeat(MAX_INLINE_LINE_BYTES + 1), "ab", deadline).is_none());
+        let prefix = "文档".repeat(900);
+        let suffix = " unchanged".repeat(200);
+        let old = format!("{prefix} scale: 1{suffix}");
+        let new = format!("{prefix} scale: 0.8888889{suffix}");
+        let [removed, added] = inline_line(&old, &new, deadline).unwrap();
+        assert_eq!(slices(&old, removed), ["1"]);
+        assert_eq!(slices(&new, added), ["0.8888889"]);
     }
 
     #[test]
@@ -672,7 +707,10 @@ mod tests {
             kind: Kind::Replace,
         }];
         let (sender, cancel) = Cancellation::new();
-        assert!(inline_changes(&lines, Instant::now(), &cancel).is_empty());
+        assert_eq!(
+            inline_changes(&lines, Instant::now(), &cancel)[&0][0].as_slice(),
+            std::slice::from_ref(&(6..7))
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         let ranges = inline_changes(&lines, deadline, &cancel);
         assert_eq!(
