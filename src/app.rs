@@ -479,6 +479,8 @@ pub(crate) struct Desk {
     pub(crate) updater: crate::updater::Updater,
     pub tools_open: bool,
     pub import_message: String,
+    pub file_chat_target: Option<crate::chat_draft::Target>,
+    pub file_chat_pending: Option<std::sync::mpsc::Receiver<bool>>,
     pub status_message: String,
     pub status_is_error: bool,
     status_from_operation: bool,
@@ -631,6 +633,8 @@ impl Desk {
             updater: crate::updater::Updater::new(),
             tools_open: false,
             import_message,
+            file_chat_target: None,
+            file_chat_pending: None,
             status_message: warning.unwrap_or_default(),
             status_is_error,
             status_from_operation: false,
@@ -2288,6 +2292,16 @@ impl Desk {
     }
 
     pub fn events(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.file_chat_pending.as_ref().map(|rx| rx.try_recv())
+            && result != Err(std::sync::mpsc::TryRecvError::Empty)
+        {
+            self.file_chat_pending = None;
+            if result == Ok(true) {
+                self.tell("已将文件路径粘贴到当前 ChatGPT 草稿", false);
+            } else {
+                self.tell("无法定位 ChatGPT 输入框。请打开目标对话后重试。", true);
+            }
+        }
         if let Some(diff) = &mut self.diff {
             diff.poll(ctx);
         }

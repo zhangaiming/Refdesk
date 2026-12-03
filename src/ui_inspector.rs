@@ -251,6 +251,37 @@ fn select_file_rows(rows: &[FileRow], area: Area, selection: &mut FileSelection)
         .collect();
 }
 
+fn file_chat_paths(
+    files: &[Change],
+    clicked: &Change,
+    selection: &FileSelection,
+    details: Option<&crate::git::Details>,
+    head: Option<&str>,
+) -> String {
+    let batch = selection.area == Some(clicked.area) && selection.paths.contains(&clicked.path);
+    let line = |file: &Change| {
+        let pair = crate::git::compare(file, details, head);
+        let (path, version) = if matches!(pair.right, crate::git::Version::Empty) {
+            (pair.left_path, pair.left)
+        } else {
+            (pair.right_path, pair.right)
+        };
+        match crate::chat_draft::version_label(&version) {
+            Some(label) => format!("{path}（版本：{label}）"),
+            None => path,
+        }
+    };
+    if !batch {
+        return line(clicked);
+    }
+    files
+        .iter()
+        .filter(|file| file.area == clicked.area && selection.paths.contains(&file.path))
+        .map(line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn file_select_all_label(area: Area) -> &'static str {
     match area {
         Area::Staged => "全选已暂存",
@@ -1027,6 +1058,9 @@ impl Desk {
                             }
                             ctx.request_repaint();
                         }
+                        if response.secondary_clicked() {
+                            self.file_chat_target = crate::chat_draft::current();
+                        }
                         response.context_menu(|ui| {
                             if let Some(root) = &self.active {
                                 let path = root.join(&file.path);
@@ -1129,6 +1163,27 @@ impl Desk {
                                         ui.close_menu();
                                     }
                                 });
+                            }
+                            if let Some(target) = self.file_chat_target
+                                && ui
+                                    .add_enabled(
+                                        self.file_chat_pending.is_none(),
+                                        egui::Button::new("询问ChatGPT"),
+                                    )
+                                    .clicked()
+                            {
+                                let head = state
+                                    .and_then(|repo| repo.status.as_ref())
+                                    .and_then(|status| status.head.as_deref());
+                                let draft = file_chat_paths(
+                                    files,
+                                    file,
+                                    selection,
+                                    self.details.as_ref(),
+                                    head,
+                                );
+                                self.file_chat_pending = Some(target.paste(draft, ctx.clone()));
+                                ui.close_menu();
                             }
                             if ui.button("复制路径").clicked() {
                                 ui.ctx().copy_text(file.path.clone());
@@ -1306,6 +1361,49 @@ mod tests {
             left_gitlink: false,
             right_gitlink: false,
         }
+    }
+
+    #[test]
+    fn chat_paths_use_clicked_selection_and_existing_file_revision() {
+        use crate::git::{Details, Version};
+        let files = [
+            change("a.json", Area::Unstaged),
+            change("b.json", Area::Unstaged),
+            change("a.json", Area::Staged),
+        ];
+        let selection = FileSelection {
+            area: Some(Area::Unstaged),
+            paths: ["a.json".into(), "b.json".into()].into(),
+            anchor: None,
+        };
+        assert_eq!(
+            file_chat_paths(&files, &files[1], &selection, None, None),
+            "a.json\nb.json"
+        );
+        assert_eq!(
+            file_chat_paths(&files, &files[2], &selection, None, None),
+            "a.json（版本：暂存区）"
+        );
+        let details = Details {
+            title: String::new(),
+            message: String::new(),
+            date: String::new(),
+            author: String::new(),
+            files: vec![],
+            from: Version::Commit("parent".into()),
+            to: Version::Commit("revision".into()),
+            base: Version::Empty,
+        };
+        let mut historical = change("new/path", Area::Commit);
+        assert_eq!(
+            file_chat_paths(&[], &historical, &selection, Some(&details), None),
+            "new/path（版本：revision）"
+        );
+        historical.code = 'D';
+        assert_eq!(
+            file_chat_paths(&[], &historical, &selection, Some(&details), None),
+            "new/path（版本：parent）"
+        );
     }
 
     #[test]

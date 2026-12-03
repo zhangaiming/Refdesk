@@ -824,6 +824,12 @@ mod tests {
             let row = find(&mut desk, name, true);
             click(&mut desk, row, PointerButton::Secondary);
             find(&mut desk, "打开方式", false);
+            assert_eq!(
+                frame(&mut desk, vec![])
+                    .iter()
+                    .any(|(text, _)| text == "询问ChatGPT"),
+                crate::chat_draft::current().is_some()
+            );
             let label = format!("用 {} 打开", app.name());
             assert_eq!(
                 frame(&mut desk, vec![])
