@@ -1268,12 +1268,8 @@ pub(crate) fn browse_files(
 
 pub(crate) const PATH_LOG_PAGE: usize = 100;
 
-pub(crate) struct PathCommit {
-    pub id: String,
-    pub date: String,
-    pub author: String,
-    pub subject: String,
-}
+mod path_history;
+pub(crate) use path_history::{PathCommit, path_details, path_log};
 
 pub(crate) fn path_log_head(root: &Path) -> Result<Option<String>> {
     let out = output(
@@ -1287,56 +1283,6 @@ pub(crate) fn path_log_head(root: &Path) -> Result<Option<String>> {
     let id = trim(&checked(out)?);
     ensure!(oid(&id), "无法读取当前提交");
     Ok(Some(id))
-}
-
-pub(crate) fn path_log(
-    root: &Path,
-    revision: &str,
-    path: &str,
-    directory: bool,
-    skip: usize,
-) -> Result<Vec<PathCommit>> {
-    ensure!(oid(revision), "无效的提交标识");
-    if !path.is_empty() {
-        safe_relative(path)?;
-    }
-    let skip = format!("--skip={skip}");
-    let limit = format!("--max-count={}", PATH_LOG_PAGE + 1);
-    let mut args = vec![
-        "log",
-        "-z",
-        "--format=%H%x00%as%x00%an%x00%s",
-        &limit,
-        &skip,
-    ];
-    if !directory {
-        args.push("--follow");
-    }
-    args.extend([revision, "--"]);
-    if !path.is_empty() {
-        args.push(path);
-    }
-    let bytes = run(root, &args)?;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut fields = bytes
-        .strip_suffix(&[0])
-        .unwrap_or(&bytes)
-        .split(|b| *b == 0);
-    let mut rows = Vec::new();
-    while let Some(id) = fields.next() {
-        let id = string(id);
-        ensure!(oid(&id), "无法读取路径历史");
-        let mut field = || fields.next().map(string).context("路径历史不完整");
-        rows.push(PathCommit {
-            id,
-            date: field()?,
-            author: field()?,
-            subject: field()?,
-        });
-    }
-    Ok(rows)
 }
 
 pub fn safe_relative(path: &str) -> Result<&Path> {
@@ -3747,6 +3693,8 @@ mod tests {
         git(&["add", "--", "."])?;
         git(&["commit", "-m", "add notes"])?;
         let base = trim(&git(&["rev-parse", "HEAD"])?);
+        git(&["commit", "--allow-empty", "-m", "between path changes"])?;
+        let true_parent = trim(&git(&["rev-parse", "HEAD"])?);
         let renamed = format!("{dir}/renamed.txt");
         git(&["mv", "--", &path, &renamed])?;
         git(&["commit", "-m", "rename notes"])?;
@@ -3797,8 +3745,26 @@ mod tests {
         let old = browse_files(&root, Some(&base), &IgnoredScope::None)?;
         assert!(old.iter().any(|f| f.path == path && f.area == Area::Commit));
         assert!(!old.iter().any(|f| f.path == renamed || f.code == '!'));
-        let subjects =
-            |rows: Vec<PathCommit>| rows.into_iter().map(|row| row.subject).collect::<Vec<_>>();
+        for (target, directory) in [(&renamed[..], false), (dir, true)] {
+            let rows = path_log(&root, &head, target, directory, 0)?;
+            assert_eq!(
+                rows[0].commit.parents.as_slice(),
+                std::slice::from_ref(&base)
+            );
+            if !directory {
+                assert_eq!(rows[0].file_path.as_deref(), Some(renamed.as_str()));
+                assert_eq!(rows[1].file_path.as_deref(), Some(path.as_str()));
+            }
+            let (details, parents) = path_details(&root, rows[0].commit.clone())?;
+            assert_eq!(parents.as_slice(), std::slice::from_ref(&true_parent));
+            assert!(matches!(details.from, Version::Commit(ref id) if id == &true_parent));
+            assert_eq!(details.files[0].old_path.as_deref(), Some(path.as_str()));
+        }
+        let subjects = |rows: Vec<PathCommit>| {
+            rows.into_iter()
+                .map(|row| row.commit.subject)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             subjects(path_log(&root, &head, &renamed, false, 0)?),
             ["rename notes", "add notes"]

@@ -20,6 +20,7 @@ mod layout;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_menu;
+mod path_history;
 mod settings;
 mod syntax;
 mod tasks;

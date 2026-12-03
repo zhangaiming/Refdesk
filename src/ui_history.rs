@@ -542,6 +542,56 @@ impl Desk {
     }
 }
 
+pub(crate) fn path_graph(
+    ui: &mut egui::Ui,
+    rows: &[Row],
+    lanes: usize,
+    history: &History,
+    selected: Option<usize>,
+    height: f32,
+) -> Option<usize> {
+    let width = ui.available_width();
+    let graph_width = graph_width(width, lanes);
+    table_header(ui, width, graph_width);
+    let mut chosen = None;
+    let today = Local::now().date_naive();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("path-graph")
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW, rows.len(), |ui, range| {
+                for index in range {
+                    let row = &rows[index];
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
+                    row_fill(ui, rect, selected == Some(index), &response, false);
+                    draw_rails(
+                        ui,
+                        rect,
+                        graph_width,
+                        lanes,
+                        &row.graph,
+                        row.commit.parents.len() > 1,
+                        history.head.as_ref() == Some(&row.commit.id),
+                    );
+                    draw_commit(ui, rect, graph_width, history, row, today, false);
+                    if response.clicked() {
+                        chosen = Some(index);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("复制 SHA").clicked() {
+                            ui.ctx().copy_text(row.commit.id.clone());
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+    });
+    chosen
+}
+
 fn graph_width(width: f32, lanes: usize) -> f32 {
     (35.0 + lanes.max(1) as f32 * 12.0).clamp(47.0, (width * 0.28).max(47.0))
 }

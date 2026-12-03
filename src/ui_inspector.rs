@@ -113,7 +113,7 @@ impl FileGroup {
     }
 }
 
-enum FileRow {
+pub(crate) enum FileRow {
     Group {
         name: &'static str,
         group: FileGroup,
@@ -122,7 +122,7 @@ enum FileRow {
     File(Change),
 }
 
-fn directory_selection_target<'a>(
+pub(crate) fn directory_selection_target<'a>(
     rows: &'a [FileRow],
     selection: &FileSelection,
 ) -> Option<(usize, &'a Change)> {
@@ -197,7 +197,7 @@ fn file_rows(
 
 pub(crate) struct FileListing {
     pub files: std::sync::Arc<Vec<Change>>,
-    rows: Vec<FileRow>,
+    pub(crate) rows: Vec<FileRow>,
     directories: HashMap<String, Vec<usize>>,
 }
 impl FileListing {
@@ -614,65 +614,22 @@ impl Desk {
         let colors = theme::palette(ctx);
         let worktree = matches!(self.selection, Selection::Worktree);
         let options_before = self.browser.options;
-        ui.horizontal_wrapped(|ui| {
-            heading(ui, crate::layout::Pane::Files, "文件", None);
-            ui.toggle_value(&mut self.browser.options.regex, ".*")
-                .on_hover_text("开启正则搜索，关闭后恢复模糊搜索");
-            ui.menu_button("筛选", |ui| {
-                ui.checkbox(&mut self.browser.options.recursive, "包含子目录");
-                ui.separator();
-                ui.add_enabled_ui(worktree, |ui| {
-                    ui.checkbox(&mut self.browser.options.untracked, "未跟踪");
-                    ui.checkbox(&mut self.browser.options.ignored, "已忽略");
-                });
-                ui.checkbox(&mut self.browser.options.unchanged, "未修改");
-                ui.separator();
-                ui.add_enabled_ui(worktree, |ui| {
-                    ui.checkbox(
-                        &mut self.browser.options.respect_ignores,
-                        "搜索时遵循 .gitignore",
-                    );
-                    if ui.button("搜索例外路径…").clicked()
-                        && let Some(root) = &self.active
-                    {
-                        self.browser.exception_draft = Some(
-                            self.settings
-                                .search_ignore_exceptions
-                                .get(root)
-                                .map(|paths| paths.join("\n"))
-                                .unwrap_or_default(),
-                        );
-                        ui.close_menu();
-                    }
-                });
-            });
-            ui.menu_button("排序", |ui| {
-                use crate::file_browser::Sort::*;
-                let fuzzy = self.browser.options.fuzzy_active(&self.file_query);
-                let sort = if fuzzy {
-                    &mut self.browser.options.fuzzy_sort
-                } else {
-                    &mut self.browser.options.sort
-                };
-                for (key, label) in [
-                    (
-                        Grouped,
-                        if fuzzy {
-                            "相关度（按变更分组）"
-                        } else {
-                            "按变更分组"
-                        },
-                    ),
-                    (Path, "路径"),
-                    (Name, "文件名"),
-                    (State, "状态"),
-                ] {
-                    if ui.selectable_value(sort, key, label).clicked() {
-                        ui.close_menu();
-                    }
-                }
-            });
-        });
+        if file_toolbar(
+            ui,
+            &mut self.browser.options,
+            &self.file_query,
+            worktree,
+            true,
+        ) && let Some(root) = &self.active
+        {
+            self.browser.exception_draft = Some(
+                self.settings
+                    .search_ignore_exceptions
+                    .get(root)
+                    .map(|paths| paths.join("\n"))
+                    .unwrap_or_default(),
+            );
+        }
         if let Some(draft) = &mut self.browser.exception_draft {
             let mut open = true;
             let mut save = false;
@@ -729,20 +686,7 @@ impl Desk {
                 action.run(self, ctx);
             }
         }
-        let query_changed = ui
-            .add(
-                filter_field(
-                    &mut self.file_query,
-                    RichText::new(if self.browser.options.regex {
-                        "正则表达式…"
-                    } else {
-                        "模糊搜索…"
-                    })
-                    .color(colors.subtle),
-                )
-                .desired_width(f32::INFINITY),
-            )
-            .changed();
+        let query_changed = file_search_input(ui, &mut self.file_query, self.browser.options.regex);
         let expanded = !self.file_query.trim().is_empty()
             || self.browser.options.unchanged
             || (worktree && self.browser.options.ignored);
@@ -798,19 +742,297 @@ impl Desk {
                 self.clear_diff();
             }
         }
-        let files = listing.files.as_slice();
+        let listing_changed = self.browser.rendered_request != self.browser.search_request;
+        self.browser.rendered_request = self.browser.search_request;
         let state = self.active.as_ref().and_then(|root| self.repos.get(root));
-        let status_busy =
-            state.is_some_and(|state| state.status_busy && state.rebase_message.is_none());
+        let actions = FileRows {
+            root: self.active.as_deref(),
+            settings: &self.settings,
+            selection: &mut self.file_selection,
+            details: self.details.as_ref(),
+            head: state
+                .and_then(|r| r.status.as_ref())
+                .and_then(|s| s.head.as_deref()),
+            options: self.browser.options,
+            query: &self.file_query,
+            folder: &self.browser.folder,
+            chat_target: &mut self.file_chat_target,
+            chat_pending: &mut self.file_chat_pending,
+            worktree,
+            can_update_index: self
+                .active
+                .as_ref()
+                .is_some_and(|r| !self.operations.contains(r)),
+            details_busy: self.details_busy,
+            status_busy: state.is_some_and(|r| r.status_busy && r.rebase_message.is_none()),
+            status_error: state.and_then(|r| r.status_error.as_deref()),
+        }
+        .show(
+            ui,
+            &result,
+            listing_changed,
+            reveal_row,
+            std::mem::take(&mut self.reset_file_scroll),
+            collapsed_groups_id,
+        );
+        self.apply_file_actions(ctx, actions, false);
+    }
+
+    pub(crate) fn apply_file_actions(
+        &mut self,
+        ctx: &egui::Context,
+        actions: FileActions,
+        history: bool,
+    ) {
+        let FileActions {
+            directory,
+            app_action,
+            desktop_action,
+            folder_choice,
+            log_path,
+            chosen,
+            external,
+            index_operation,
+            discard_paths,
+            #[cfg(windows)]
+            open,
+        } = actions;
+        if let Some(action) = directory {
+            match action {
+                crate::file_browser::DirectoryAction::History(path) if history => {
+                    self.show_history_file_log(ctx, path, true)
+                }
+                other => other.run(self, ctx),
+            }
+        }
+        if let Some((app, path)) = app_action
+            && let Err(error) = app.launch(&path)
+        {
+            self.tell(format!("无法打开 {}：{error:#}", path.display()), true);
+        }
+        if let Some((action, path)) = desktop_action
+            && let Err(error) = action.run(&path)
+        {
+            self.tell(format!("无法打开 {}：{error}", path.display()), true);
+        }
+        if let Some(folder) = folder_choice {
+            if history {
+                if let Some(log) = &mut self.browser.log {
+                    log.files.set_folder(folder);
+                }
+            } else {
+                self.browser.set_folder(folder);
+            }
+        }
+        if let Some((path, dir)) = log_path {
+            if history {
+                self.show_history_file_log(ctx, path, dir);
+            } else {
+                self.show_path_log(ctx, path, dir);
+            }
+        }
+        if let Some(file) = chosen {
+            let tool = external
+                .then(|| self.settings.matching_tool(&file.path).cloned())
+                .flatten();
+            if history {
+                self.select_path_file(ctx, file);
+            } else {
+                self.choose_file(ctx, file);
+            }
+            if let Some(tool) = tool {
+                if history {
+                    if let Some(pair) = self.browser.log.as_ref().and_then(|l| l.pair.clone()) {
+                        self.external_pair(ctx, tool, pair);
+                    }
+                } else {
+                    self.external(ctx, tool);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(path) = open {
+            self.open_conflict_file(&path);
+        }
+        if let (Some(operation), Some(root)) = (index_operation, self.active.clone()) {
+            self.operate(ctx, root, operation);
+        }
+        if let (Some((tracked, untracked)), Some(root)) = (discard_paths, self.active.clone()) {
+            let count = tracked.len() + untracked.len();
+            let target = match (tracked.as_slice(), untracked.as_slice()) {
+                ([path], []) | ([], [path]) => format!("「{path}」的改动"),
+                _ => format!("这 {count} 个文件的改动"),
+            };
+            let mut question = format!("丢弃{target}？");
+            if !tracked.is_empty() {
+                question.push_str(&format!(
+                    "\n{} 个已跟踪文件将恢复到暂存区中的版本，未暂存改动无法撤销。",
+                    tracked.len()
+                ));
+            }
+            if !untracked.is_empty() {
+                question.push_str(&format!(
+                    "\n{} 个未跟踪文件将移到{TRASH_NAME}。",
+                    untracked.len()
+                ));
+            }
+            self.dialog = Some(Dialog::Operation {
+                root,
+                operation: Operation::DiscardFiles { tracked, untracked },
+                title: "丢弃改动",
+                question,
+            });
+        }
+    }
+}
+
+pub(crate) fn file_toolbar(
+    ui: &mut egui::Ui,
+    options: &mut crate::file_browser::Options,
+    query: &str,
+    worktree: bool,
+    main: bool,
+) -> bool {
+    let mut edit_exceptions = false;
+    ui.horizontal_wrapped(|ui| {
+        if main {
+            heading(ui, crate::layout::Pane::Files, "文件", None);
+        } else {
+            ui.strong("文件");
+        }
+        ui.toggle_value(&mut options.regex, ".*")
+            .on_hover_text("开启正则搜索，关闭后恢复模糊搜索");
+        ui.menu_button("筛选", |ui| {
+            ui.checkbox(&mut options.recursive, "包含子目录");
+            ui.separator();
+            ui.add_enabled_ui(worktree, |ui| {
+                ui.checkbox(&mut options.untracked, "未跟踪");
+                ui.checkbox(&mut options.ignored, "已忽略");
+            });
+            ui.checkbox(&mut options.unchanged, "未修改");
+            ui.separator();
+            ui.add_enabled_ui(worktree, |ui| {
+                ui.checkbox(&mut options.respect_ignores, "搜索时遵循 .gitignore");
+                if ui.button("搜索例外路径…").clicked() {
+                    edit_exceptions = true;
+                    ui.close_menu();
+                }
+            });
+        });
+        ui.menu_button("排序", |ui| {
+            use crate::file_browser::Sort::*;
+            let fuzzy = options.fuzzy_active(query);
+            let sort = if fuzzy {
+                &mut options.fuzzy_sort
+            } else {
+                &mut options.sort
+            };
+            for (key, label) in [
+                (
+                    Grouped,
+                    if fuzzy {
+                        "相关度（按变更分组）"
+                    } else {
+                        "按变更分组"
+                    },
+                ),
+                (Path, "路径"),
+                (Name, "文件名"),
+                (State, "状态"),
+            ] {
+                if ui.selectable_value(sort, key, label).clicked() {
+                    ui.close_menu();
+                }
+            }
+        });
+    });
+    edit_exceptions
+}
+pub(crate) fn file_search_input(ui: &mut egui::Ui, query: &mut String, regex: bool) -> bool {
+    let colors = theme::palette(ui.ctx());
+    ui.add(
+        filter_field(
+            query,
+            RichText::new(if regex {
+                "正则表达式…"
+            } else {
+                "模糊搜索…"
+            })
+            .color(colors.subtle),
+        )
+        .desired_width(f32::INFINITY),
+    )
+    .changed()
+}
+
+#[derive(Default)]
+pub(crate) struct FileActions {
+    pub directory: Option<crate::file_browser::DirectoryAction>,
+    desktop_action: Option<(crate::desktop::Action, std::path::PathBuf)>,
+    app_action: Option<(&'static crate::desktop_apps::Installed, std::path::PathBuf)>,
+    pub folder_choice: Option<String>,
+    log_path: Option<(String, bool)>,
+    pub chosen: Option<Change>,
+    external: bool,
+    index_operation: Option<Operation>,
+    discard_paths: Option<(Vec<String>, Vec<String>)>,
+    #[cfg(windows)]
+    open: Option<String>,
+}
+
+pub(crate) struct FileRows<'a> {
+    pub root: Option<&'a std::path::Path>,
+    pub settings: &'a crate::settings::Settings,
+    pub selection: &'a mut FileSelection,
+    pub details: Option<&'a crate::git::Details>,
+    pub head: Option<&'a str>,
+    pub options: crate::file_browser::Options,
+    pub query: &'a str,
+    pub folder: &'a str,
+    pub chat_target: &'a mut Option<crate::chat_draft::Target>,
+    pub chat_pending: &'a mut Option<std::sync::mpsc::Receiver<bool>>,
+    pub worktree: bool,
+    pub can_update_index: bool,
+    pub details_busy: bool,
+    pub status_busy: bool,
+    pub status_error: Option<&'a str>,
+}
+impl FileRows<'_> {
+    pub fn show(
+        self,
+        ui: &mut egui::Ui,
+        result: &crate::file_browser::SearchResult,
+        listing_changed: bool,
+        reveal_row: Option<usize>,
+        reset_scroll: bool,
+        collapsed_groups_id: egui::Id,
+    ) -> FileActions {
+        let Self {
+            root,
+            settings,
+            selection,
+            details,
+            head,
+            options,
+            query,
+            folder,
+            chat_target,
+            chat_pending,
+            worktree,
+            can_update_index,
+            details_busy,
+            status_busy,
+            status_error,
+        } = self;
+        let ctx = ui.ctx().clone();
+        let colors = theme::palette(&ctx);
+        let listing = &result.listing;
+        let files = listing.files.as_slice();
+        let mut directory_menu = DirectoryMenu::new(root);
         let mut log_path = None;
-        let mut directory_menu = DirectoryMenu::new(self.active.as_deref());
         let mut desktop_action = None;
         let mut app_action = None;
         let mut folder_choice = None;
-        let can_update_index = self
-            .active
-            .as_ref()
-            .is_some_and(|root| !self.operations.contains(root));
         let mut chosen = None;
         let mut external = false;
         #[cfg(windows)]
@@ -818,9 +1040,6 @@ impl Desk {
         let mut index_operation = None;
         let mut discard_paths = None;
         let mut select_all = None;
-        let listing_changed = self.browser.rendered_request != self.browser.search_request;
-        self.browser.rendered_request = self.browser.search_request;
-        let selection = &mut self.file_selection;
         if listing_changed
             && let Some(area) = selection.area
             && !selection.paths.is_empty()
@@ -843,8 +1062,8 @@ impl Desk {
                 ui.colored_label(colors.muted, format!("已选 {} 项", selection.paths.len()));
             }
         });
-        let reset_scroll = std::mem::take(&mut self.reset_file_scroll) || query_changed;
-        if worktree && let Some(error) = state.and_then(|state| state.status_error.as_ref()) {
+
+        if worktree && let Some(error) = status_error {
             ui.colored_label(colors.removed.foreground, error);
         }
         let entries = listing.rows.as_slice();
@@ -854,16 +1073,13 @@ impl Desk {
                 format!("无效的正则表达式：{error}"),
             );
         } else if entries.is_empty() {
-            if !self.file_query.is_empty()
-                || !self.browser.folder.is_empty()
-                || self.browser.options != Default::default()
-            {
+            if !query.is_empty() || !folder.is_empty() || options != Default::default() {
                 ui.label(
                     RichText::new("未找到匹配的文件")
                         .color(colors.muted)
                         .small(),
                 );
-            } else if !status_busy && !self.details_busy {
+            } else if !status_busy && !details_busy {
                 ui.label(
                     RichText::new(if worktree {
                         "没有待比较的文件"
@@ -877,10 +1093,10 @@ impl Desk {
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let list = egui::ScrollArea::vertical().id_salt(("file-list", self.details_busy));
+            let list = egui::ScrollArea::vertical().id_salt(("file-list", details_busy));
             let list = if let Some(row) = reveal_row {
                 list.vertical_scroll_offset(row as f32 * ROW)
-            } else if reset_scroll || reveal_conflict {
+            } else if reset_scroll {
                 list.vertical_scroll_offset(0.0)
             } else {
                 list
@@ -907,7 +1123,11 @@ impl Desk {
                                         name,
                                     )
                                 });
-                                let collapsed = collapsed_groups.contains(group);
+                                let collapsed = ctx
+                                    .data(|data| {
+                                        data.get_temp::<Vec<FileGroup>>(collapsed_groups_id)
+                                    })
+                                    .is_some_and(|groups| groups.contains(group));
                                 if response.clicked() {
                                     ctx.data_mut(|data| {
                                         let groups = data
@@ -970,7 +1190,7 @@ impl Desk {
                             }
                             FileRow::File(file) => file,
                         };
-                        let row_id = ui.id().with((&self.active, &file.path, file.area));
+                        let row_id = ui.id().with((root, &file.path, file.area));
                         let response = ui.interact(rect, row_id, Sense::click());
                         let area = file.area;
                         let can_extend = entries[index].range_file(area).is_some();
@@ -1016,8 +1236,7 @@ impl Desk {
                             short.to_owned()
                         };
                         let label = if worktree
-                            && self.browser.options.active_sort(&self.file_query)
-                                != crate::file_browser::Sort::Grouped
+                            && options.active_sort(query) != crate::file_browser::Sort::Grouped
                             && area == Area::Staged
                         {
                             format!("{label} · 已暂存")
@@ -1091,17 +1310,17 @@ impl Desk {
                             if response.double_clicked()
                                 && !toggle_selection
                                 && !extend_range
-                                && self.settings.matching_tool(&file.path).is_some()
+                                && settings.matching_tool(&file.path).is_some()
                             {
                                 external = true;
                             }
                             ctx.request_repaint();
                         }
                         if response.secondary_clicked() {
-                            self.file_chat_target = crate::chat_draft::current();
+                            *chat_target = crate::chat_draft::current();
                         }
                         response.context_menu(|ui| {
-                            if let Some(root) = &self.active {
+                            if let Some(root) = root {
                                 let path = root.join(&file.path);
                                 if ui
                                     .add_enabled(path.is_file(), egui::Button::new("打开"))
@@ -1200,25 +1419,16 @@ impl Desk {
                                     directory_menu.show(ui, directory);
                                 });
                             }
-                            if let Some(target) = self.file_chat_target
+                            if let Some(target) = *chat_target
                                 && ui
                                     .add_enabled(
-                                        self.file_chat_pending.is_none(),
+                                        chat_pending.is_none(),
                                         egui::Button::new("询问ChatGPT"),
                                     )
                                     .clicked()
                             {
-                                let head = state
-                                    .and_then(|repo| repo.status.as_ref())
-                                    .and_then(|status| status.head.as_deref());
-                                let draft = file_chat_paths(
-                                    files,
-                                    file,
-                                    selection,
-                                    self.details.as_ref(),
-                                    head,
-                                );
-                                self.file_chat_pending = Some(target.paste(draft, ctx.clone()));
+                                let draft = file_chat_paths(files, file, selection, details, head);
+                                *chat_pending = Some(target.paste(draft, ctx.clone()));
                                 ui.close_menu();
                             }
                             if ui.button("复制路径").clicked() {
@@ -1295,7 +1505,7 @@ impl Desk {
                                     }
                                 }
                             }
-                            if self.settings.matching_tool(&file.path).is_some()
+                            if settings.matching_tool(&file.path).is_some()
                                 && ui.button("用外部工具比较").clicked()
                             {
                                 chosen = Some(file.clone());
@@ -1323,66 +1533,18 @@ impl Desk {
             select_file_rows(entries, area, selection);
             ctx.request_repaint();
         }
-        if let Some(action) = directory_menu.action {
-            action.run(self, ctx);
-        }
-        if let Some((app, path)) = app_action
-            && let Err(error) = app.launch(&path)
-        {
-            self.tell(format!("无法打开 {}：{error:#}", path.display()), true);
-        }
-        if let Some((action, path)) = desktop_action
-            && let Err(error) = action.run(&path)
-        {
-            self.tell(format!("无法打开 {}：{error}", path.display()), true);
-        }
-        if let Some(folder) = folder_choice {
-            self.browser.set_folder(folder);
-        }
-        if let Some((path, dir)) = log_path {
-            self.show_path_log(ctx, path, dir);
-        }
-        if let Some(file) = chosen {
-            let tool = external
-                .then(|| self.settings.matching_tool(&file.path).cloned())
-                .flatten();
-            self.choose_file(ctx, file);
-            if let Some(tool) = tool {
-                self.external(ctx, tool);
-            }
-        }
-        #[cfg(windows)]
-        if let Some(path) = open {
-            self.open_conflict_file(&path);
-        }
-        if let (Some(operation), Some(root)) = (index_operation, self.active.clone()) {
-            self.operate(ctx, root, operation);
-        }
-        if let (Some((tracked, untracked)), Some(root)) = (discard_paths, self.active.clone()) {
-            let count = tracked.len() + untracked.len();
-            let target = match (tracked.as_slice(), untracked.as_slice()) {
-                ([path], []) | ([], [path]) => format!("「{path}」的改动"),
-                _ => format!("这 {count} 个文件的改动"),
-            };
-            let mut question = format!("丢弃{target}？");
-            if !tracked.is_empty() {
-                question.push_str(&format!(
-                    "\n{} 个已跟踪文件将恢复到暂存区中的版本，未暂存改动无法撤销。",
-                    tracked.len()
-                ));
-            }
-            if !untracked.is_empty() {
-                question.push_str(&format!(
-                    "\n{} 个未跟踪文件将移到{TRASH_NAME}。",
-                    untracked.len()
-                ));
-            }
-            self.dialog = Some(Dialog::Operation {
-                root,
-                operation: Operation::DiscardFiles { tracked, untracked },
-                title: "丢弃改动",
-                question,
-            });
+        FileActions {
+            directory: directory_menu.action,
+            app_action,
+            desktop_action,
+            folder_choice,
+            log_path,
+            chosen,
+            external,
+            index_operation,
+            discard_paths,
+            #[cfg(windows)]
+            open,
         }
     }
 }

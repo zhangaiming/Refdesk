@@ -1,9 +1,4 @@
-use crate::{
-    app::Desk,
-    git::{Change, PATH_LOG_PAGE, PathCommit},
-    layout::Pane,
-    ui::heading,
-};
+use crate::{app::Desk, git::Change, layout::Pane, ui::heading};
 use eframe::egui;
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
@@ -386,43 +381,7 @@ impl Browser {
     }
 }
 
-pub(crate) struct PathLog {
-    pub path: String,
-    pub directory: bool,
-    pub revision: Option<String>,
-    pub request: u64,
-    pub rows: Vec<PathCommit>,
-    pub busy: bool,
-    pub more: bool,
-    error: Option<String>,
-}
-impl PathLog {
-    pub fn new(path: String, directory: bool, revision: Option<String>) -> Self {
-        Self {
-            path,
-            directory,
-            revision,
-            request: 0,
-            rows: vec![],
-            busy: false,
-            more: true,
-            error: None,
-        }
-    }
-    pub fn finish(&mut self, result: Result<(Option<String>, Vec<PathCommit>), String>) {
-        self.busy = false;
-        match result {
-            Ok((revision, mut rows)) => {
-                self.revision = revision;
-                self.error = None;
-                self.more = rows.len() > PATH_LOG_PAGE;
-                rows.truncate(PATH_LOG_PAGE);
-                self.rows.extend(rows);
-            }
-            Err(message) => self.error = Some(message),
-        }
-    }
-}
+use crate::path_history::PathLog;
 
 pub(crate) enum DirectoryAction {
     Open(std::path::PathBuf),
@@ -621,61 +580,6 @@ impl Desk {
         self.browser.set_folder(folder);
         if let Some(action) = menu.action {
             action.run(self, ctx);
-        }
-    }
-    pub(crate) fn path_log_window(&mut self, ctx: &egui::Context) {
-        let Some(log) = &self.browser.log else { return };
-        let mut next = false;
-        let title = format!(
-            "提交历史 · {}",
-            if log.path.is_empty() {
-                "整个仓库"
-            } else {
-                &log.path
-            }
-        );
-        let window = crate::ui_dialogs::dialog_window(ctx, &title)
-            .id(egui::Id::new("path-log"))
-            .default_width(600.0);
-        let close = crate::ui_dialogs::show_dialog(window, ctx, &title, self.focused, |ui| {
-            egui::ScrollArea::both()
-                .id_salt(("path-log-rows", &log.path, &log.revision))
-                .max_height(400.0)
-                .show_rows(ui, 20.0, log.rows.len(), |ui, range| {
-                    for row in &log.rows[range] {
-                        let response = ui.selectable_label(
-                            false,
-                            format!(
-                                "{}   {}   {}   {}",
-                                &row.id[..8],
-                                row.date,
-                                row.author,
-                                row.subject
-                            ),
-                        );
-                        response.context_menu(|ui| {
-                            if ui.button("复制 SHA").clicked() {
-                                ui.ctx().copy_text(row.id.clone());
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                });
-            if log.busy {
-                ui.spinner();
-            } else if let Some(error) = &log.error {
-                ui.label(error);
-                next = ui.button("重试").clicked();
-            } else if log.more {
-                next = ui.button("加载更多").clicked();
-            } else if log.rows.is_empty() {
-                ui.label("此路径没有提交历史");
-            }
-        });
-        if close {
-            self.browser.log = None;
-        } else if next {
-            self.more_path_log(ctx);
         }
     }
 }
@@ -1002,6 +906,16 @@ mod tests {
             "-m",
             "Add notes",
         ])?;
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n# second revision\n")?;
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-am",
+            "Update ignore rules",
+        ])?;
         std::fs::write(root.join("ignored.txt"), "ignored")?;
         std::fs::write(root.join("example.cs"), "class Example {}")?;
         std::fs::write(root.join("report.CsV"), "value")?;
@@ -1239,9 +1153,80 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(4));
         }
         assert_eq!(
-            desk.browser.log.as_ref().unwrap().rows[0].subject,
+            desk.browser.log.as_ref().unwrap().rows[0].commit.subject,
             "Add notes"
         );
+        let start = Instant::now();
+        loop {
+            frame(&mut desk, vec![]);
+            let log = desk.browser.log.as_ref().unwrap();
+            if log.diff.as_ref().is_some_and(|d| !d.busy()) {
+                assert_eq!(log.pair.as_ref().unwrap().right_path, "docs/notes.txt");
+                assert!(
+                    log.details
+                        .as_ref()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .message
+                        .contains("Add notes")
+                );
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "history diff did not load"
+            );
+        }
+        let main_query = desk.file_query.clone();
+        let main_file = desk.file.clone();
+        let history_field = find(&mut desk, "正则表达式…", true);
+        click(&mut desk, history_field, PointerButton::Primary);
+        frame(&mut desk, vec![Event::Text("gitignore$".into())]);
+        let row = find(&mut desk, ".gitignore", true);
+        click(&mut desk, row, PointerButton::Primary);
+        assert_eq!(
+            desk.browser
+                .log
+                .as_ref()
+                .unwrap()
+                .file
+                .as_ref()
+                .unwrap()
+                .path,
+            ".gitignore"
+        );
+        assert_eq!(desk.file_query, main_query);
+        assert_eq!(desk.file, main_file);
+        click(&mut desk, row, PointerButton::Secondary);
+        let item = find(&mut desk, "查看历史", false);
+        click(&mut desk, item, PointerButton::Primary);
+        let start = Instant::now();
+        loop {
+            frame(&mut desk, vec![]);
+            let log = desk.browser.log.as_ref().unwrap();
+            if !log.busy {
+                assert_eq!(log.path, ".gitignore");
+                assert_eq!(log.rows.len(), 1);
+                assert_eq!(log.rows[0].commit.subject, "Add notes");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6));
+        }
+        desk.show_path_log(&ctx, ".gitignore".into(), false);
+        desk.show_path_log(&ctx, "docs".into(), true);
+        let start = Instant::now();
+        loop {
+            frame(&mut desk, vec![]);
+            let log = desk.browser.log.as_ref().unwrap();
+            if let Some(pair) = &log.pair {
+                assert_eq!(log.path, "docs");
+                assert_eq!(pair.right_path, "docs/notes.txt");
+                assert!(matches!(pair.left, crate::git::Version::Empty));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6));
+        }
         desk.browser.log = None;
         frame(&mut desk, vec![]);
         let dir = find(&mut desk, "docs", true);

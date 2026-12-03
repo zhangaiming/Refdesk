@@ -61,11 +61,7 @@ impl Desk {
             return;
         };
 
-        diff_header(
-            ui,
-            &format!("旧版本  ·  {}", version_title(&pair.left)),
-            &format!("新版本  ·  {}", version_title(&pair.right)),
-        );
+        comparison_header(ui, pair);
         let raw_button = format.filter(|format| format.raw_comparison).map(|_| {
             if self.force_text {
                 "单元格对比"
@@ -107,7 +103,20 @@ pub(crate) struct Panel<'a> {
     toggle_raw: bool,
 }
 
-impl Panel<'_> {
+impl<'a> Panel<'a> {
+    pub(crate) fn history(
+        pair: &'a crate::git::Compare,
+        changes_only: &'a mut bool,
+        full_value: &'a mut Option<String>,
+    ) -> Self {
+        Self {
+            location: Some(pair),
+            changes_only,
+            full_value,
+            raw_button: None,
+            toggle_raw: false,
+        }
+    }
     pub fn controls(&mut self, ui: &mut egui::Ui, show: impl FnOnce(&mut egui::Ui, &mut bool)) {
         ui.horizontal(|ui| {
             if let Some(label) = self.raw_button {
@@ -162,6 +171,14 @@ fn divider(ui: &egui::Ui, rect: Rect) {
         rect.center().x,
         rect.y_range(),
         Stroke::new(1.0_f32, theme::palette(ui.ctx()).divider),
+    );
+}
+
+pub(crate) fn comparison_header(ui: &mut egui::Ui, pair: &crate::git::Compare) {
+    diff_header(
+        ui,
+        &format!("旧版本  ·  {}", version_title(&pair.left)),
+        &format!("新版本  ·  {}", version_title(&pair.right)),
     );
 }
 

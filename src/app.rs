@@ -36,6 +36,15 @@ enum Event {
     DirectorySearch(u64, Result<Vec<String>, String>),
     FileSearch(u64, Option<crate::file_browser::SearchResult>),
     FileCatalog(u64, Outcome<Vec<Change>>),
+    PathFiles(
+        u64,
+        Outcome<(
+            Arc<crate::file_browser::Paths>,
+            bool,
+            crate::file_browser::SearchResult,
+        )>,
+    ),
+    PathDetails(u64, Outcome<(Details, Vec<String>)>),
     PathLog(u64, Outcome<(Option<String>, Vec<git::PathCommit>)>),
     Added(Outcome<Vec<PathBuf>>, bool),
     History(PathBuf, u64, Result<Option<HistoryView>>),
@@ -1739,7 +1748,39 @@ impl Desk {
             Selection::Commit { right, .. } => Some(right.id.clone()),
             Selection::Worktree => None,
         };
-        self.browser.log = Some(crate::file_browser::PathLog::new(path, directory, revision));
+        self.show_path_log_at(ctx, path, directory, revision);
+    }
+
+    pub(crate) fn show_history_file_log(
+        &mut self,
+        ctx: &egui::Context,
+        path: String,
+        directory: bool,
+    ) {
+        if let Some(id) = self
+            .browser
+            .log
+            .as_ref()
+            .and_then(|l| l.selected.map(|i| l.rows[i].commit.id.clone()))
+        {
+            self.show_path_log_at(ctx, path, directory, Some(id));
+        }
+    }
+
+    fn show_path_log_at(
+        &mut self,
+        ctx: &egui::Context,
+        path: String,
+        directory: bool,
+        revision: Option<String>,
+    ) {
+        self.browser.log = Some(crate::path_history::PathLog::new(
+            path,
+            directory,
+            revision,
+            self.settings.changes_only,
+            self.browser.options,
+        ));
         self.more_path_log(ctx);
     }
 
@@ -1776,6 +1817,105 @@ impl Desk {
                         Ok((revision, rows))
                     })()),
                 )
+            },
+        );
+    }
+
+    pub(crate) fn select_path_commit(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(root) = self.active.clone() else {
+            return;
+        };
+        let request = self.next();
+        let Some(log) = &mut self.browser.log else {
+            return;
+        };
+        let commit = log.rows[index].commit.clone();
+        log.selected = Some(index);
+        log.details_request = request;
+        log.parents.clear();
+        log.details = None;
+        log.files.reset_commit();
+        log.file = None;
+        log.diff = None;
+        log.pair = None;
+        self.tasks.cancel(&root, Some(ReadKind::PathDiff));
+        self.submit(
+            ctx,
+            Work::Latest(ReadKind::PathDetails, &root.clone(), request),
+            move || Event::PathDetails(request, readable(git::path_details(&root, commit))),
+        );
+    }
+
+    pub(crate) fn select_path_file(&mut self, ctx: &egui::Context, file: Change) {
+        let request = self.next();
+        let Some(root) = self.active.clone() else {
+            return;
+        };
+        let Some(log) = &mut self.browser.log else {
+            return;
+        };
+        let Some(Ok(details)) = &log.details else {
+            return;
+        };
+        let pair = git::compare(&file, Some(details), None);
+        let (session, job) = builtin_diff::registered(&pair).start(builtin_diff::Request {
+            root: root.clone(),
+            pair: pair.clone(),
+            log: ReadLog::queue("path_diff", &root, request),
+            ctx: ctx.clone(),
+        });
+        log.pair = Some(pair);
+        log.diff = Some(session);
+        log.file = Some(file);
+        self.tasks.latest(ReadKind::PathDiff, &root, request, job);
+    }
+
+    pub(crate) fn search_path_files(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.active.clone() else {
+            return;
+        };
+        let Some(log) = &self.browser.log else { return };
+        let (Some(index), Some(Ok(details))) = (log.selected, &log.details) else {
+            return;
+        };
+        let files = &log.files;
+        let key = files.key();
+        if files.requested.as_ref() == Some(&key) {
+            return;
+        }
+        let expanded = !key.query.trim().is_empty() || key.options.unchanged;
+        let cached = files.paths.clone().filter(|_| !expanded || files.expanded);
+        let expanded = expanded || cached.is_some() && files.expanded;
+        let revision = log.rows[index].commit.id.clone();
+        let details = Arc::clone(details);
+        let request = self.next();
+        let files = &mut self.browser.log.as_mut().unwrap().files;
+        files.request = request;
+        files.requested = Some(key.clone());
+        files.result = None;
+        files.token = Arc::new(());
+        let token = Arc::downgrade(&files.token);
+        self.submit(
+            ctx,
+            Work::Latest(ReadKind::PathFiles, &root.clone(), request),
+            move || {
+                let result = (|| {
+                    let paths = if let Some(paths) = cached {
+                        paths
+                    } else {
+                        let extras = if expanded {
+                            git::browse_files(&root, Some(&revision), &git::IgnoredScope::None)?
+                        } else {
+                            Vec::new()
+                        };
+                        Arc::new(crate::file_browser::Paths::new(&details.files, &extras))
+                    };
+                    let listing = key
+                        .search(&paths, || token.strong_count() == 0)
+                        .ok_or_else(|| anyhow::anyhow!("请求已取消"))?;
+                    Ok((paths, expanded, listing))
+                })();
+                Event::PathFiles(request, readable(result))
             },
         );
     }
@@ -2270,7 +2410,13 @@ impl Desk {
     }
 
     pub fn external(&mut self, ctx: &egui::Context, tool: Tool) {
-        let (Some(root), Some(pair)) = (self.active.clone(), self.comparison.clone()) else {
+        if let Some(pair) = self.comparison.clone() {
+            self.external_pair(ctx, tool, pair);
+        }
+    }
+
+    pub(crate) fn external_pair(&mut self, ctx: &egui::Context, tool: Tool, pair: Compare) {
+        let Some(root) = self.active.clone() else {
             return;
         };
         let request = self.next();
@@ -2361,13 +2507,46 @@ impl Desk {
                     }
                 }
                 Event::PathLog(request, result) => {
-                    if let Some(log) = self
-                        .browser
-                        .log
-                        .as_mut()
-                        .filter(|log| log.request == request)
+                    if let Some(log) = &mut self.browser.log
+                        && log.request == request
                     {
                         log.finish(result);
+                        if log.selected.is_none() && !log.rows.is_empty() {
+                            self.select_path_commit(ctx, 0);
+                        }
+                    }
+                }
+                Event::PathFiles(request, result) => {
+                    if let Some(log) = &mut self.browser.log
+                        && log.files.request == request
+                    {
+                        log.files.result = Some(result.map(|(paths, expanded, result)| {
+                            log.files.paths = Some(paths);
+                            log.files.expanded = expanded;
+                            result
+                        }));
+                        log.files.listing_changed = true;
+                    }
+                }
+                Event::PathDetails(request, result) => {
+                    if let Some(log) = &mut self.browser.log
+                        && log.details_request == request
+                    {
+                        let result = result.map(|(details, parents)| {
+                            log.parents = parents;
+                            details
+                        });
+                        let first = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|details| log.preferred_file(details));
+                        let first = first.map(|i| result.as_ref().unwrap().files[i].clone());
+                        log.details = Some(result.map(Arc::new));
+                        if let Some(file) = first {
+                            log.files.selection.select_single(&file);
+                            self.select_path_file(ctx, file);
+                        }
+                        self.search_path_files(ctx);
                     }
                 }
                 Event::Added(result, activate) => match result {
