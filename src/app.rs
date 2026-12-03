@@ -417,6 +417,11 @@ pub(crate) struct TrackingDialog {
 }
 
 pub(crate) enum Dialog {
+    ResetCommit {
+        root: PathBuf,
+        commit: Box<Commit>,
+        mode: git::ResetMode,
+    },
     Operation {
         root: PathBuf,
         operation: Operation,

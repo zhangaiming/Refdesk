@@ -416,6 +416,7 @@ impl Desk {
                 Dialog::NewBranch { .. } => "新建分支",
                 Dialog::NewCommitReference { tag: true, .. } => "创建标签",
                 Dialog::NewCommitReference { .. } => "创建分支",
+                Dialog::ResetCommit { .. } => "重置提交",
                 Dialog::CherryPickMerge { .. } => "摘取提交",
                 Dialog::Operation { title, .. } => *title,
                 Dialog::Tracking(dialog) if dialog.from_push => "推送",
@@ -549,6 +550,26 @@ impl Desk {
                                     );
                                 },
                             )
+                        }
+                        Dialog::ResetCommit { root, commit, mode } => {
+                            use crate::git::ResetMode;
+                            ui.label(format!("将当前 HEAD 移至 {} · {}", commit.short, commit.subject))
+                                .on_hover_text(&commit.id);
+                            ui.small(root.display().to_string());
+                            ui.separator();
+                            ui.radio_value(mode, ResetMode::Soft, "Soft　保留暂存区和工作树");
+                            ui.radio_value(mode, ResetMode::Mixed, "Mixed　重置暂存区，保留工作树");
+                            ui.radio_value(mode, ResetMode::Hard, "Hard　重置暂存区和工作树");
+                            let hard = *mode == ResetMode::Hard;
+                            if hard {
+                                ui.colored_label(colors.warning, "已跟踪文件的本地改动将丢失。阻碍检出的未跟踪文件也可能被删除。");
+                            }
+                            let enabled = self.active.as_ref() == Some(root)
+                                && !self.operations.contains(root)
+                                && self.state().is_some_and(|state| state.normal_writes_available());
+                            confirmation_buttons(ui, "重置", enabled, hard, opening, || {
+                                self.operate(ctx,root.clone(),Operation::ResetCommit {commit:commit.id.clone(),mode:*mode});
+                            })
                         }
                         Dialog::Operation {
                             root,

@@ -419,6 +419,14 @@ impl Desk {
                                 ));
                                 ui.close_menu();
                             }
+                            if ui.button("重置提交…").clicked() {
+                                click = Some(Click::Dialog(Dialog::ResetCommit {
+                                    root: root.to_path_buf(),
+                                    commit: Box::new(commit.clone()),
+                                    mode: crate::git::ResetMode::Mixed,
+                                }));
+                                ui.close_menu();
+                            }
                             if ui.button("合并提交…").clicked() {
                                 click = Some(confirm_operation(
                                     root,

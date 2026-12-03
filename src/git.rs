@@ -1611,6 +1611,23 @@ pub fn base_snapshot(root: &Path, pair: &Compare) -> Result<Vec<u8>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl ResetMode {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Stage(Vec<String>),
@@ -1634,6 +1651,10 @@ pub enum Operation {
     },
     Branch(String),
     CheckoutCommit(String),
+    ResetCommit {
+        commit: String,
+        mode: ResetMode,
+    },
     MergeCommit(String),
     CherryPick {
         commit: String,
@@ -1836,6 +1857,7 @@ impl Operation {
                 | Self::Switch(_)
                 | Self::CheckoutRemote { .. }
                 | Self::Branch(_)
+                | Self::ResetCommit { .. }
                 | Self::CheckoutCommit(_)
                 | Self::MergeCommit(_)
                 | Self::CherryPick { .. }
@@ -1922,7 +1944,10 @@ impl Operation {
             Self::Fetch | Self::Push | Self::SetUpstream { .. } | Self::PushNewUpstream { .. } => {
                 (ImmediateChange::None, None, RefreshScope::HISTORY)
             }
-            Self::Commit(_) | Self::Amend { .. } | Self::CherryPick { .. } => (
+            Self::Commit(_)
+            | Self::Amend { .. }
+            | Self::ResetCommit { .. }
+            | Self::CherryPick { .. } => (
                 ImmediateChange::None,
                 Some(TargetedRead::Head(HeadUpdate::LocateCommit)),
                 RefreshScope::BOTH,
@@ -1951,7 +1976,10 @@ impl Operation {
     }
 
     pub(crate) fn refresh_after_failure(&self) -> RefreshScope {
-        if matches!(self, Self::Recover { .. } | Self::Pull { .. }) {
+        if matches!(
+            self,
+            Self::Recover { .. } | Self::Pull { .. } | Self::ResetCommit { .. }
+        ) {
             RefreshScope::BOTH
         } else if matches!(self, Self::Push | Self::PushNewUpstream { .. }) {
             RefreshScope::HISTORY
@@ -1992,6 +2020,7 @@ impl Operation {
             Self::Switch(_) => "switch",
             Self::CheckoutRemote { .. } => "checkout_remote",
             Self::Branch(_) | Self::BranchAt { .. } => "branch_create",
+            Self::ResetCommit { .. } => "reset_commit",
             Self::CheckoutCommit(_) => "checkout_commit",
             Self::MergeCommit(_) => "merge_commit",
             Self::CherryPick { .. } => "cherry_pick",
@@ -2101,6 +2130,10 @@ impl Operation {
             Self::Branch(branch) => {
                 validate_branch(root, branch)?;
                 vec!["switch", "-c", branch]
+            }
+            Self::ResetCommit { commit, mode } => {
+                ensure!(oid(commit), "无效的提交标识");
+                vec!["reset", mode.flag(), commit, "--"]
             }
             Self::CheckoutCommit(commit) => {
                 ensure!(oid(commit), "无效的提交标识");
@@ -2571,6 +2604,51 @@ mod tests {
         let unstage = Operation::Unstage(vec!["new.txt".into()]);
         state.apply_index_operation(&unstage, Area::Staged, &BTreeSet::new());
         assert!(state.files.contains(&row("new.txt", Area::Unstaged, '?')));
+    }
+
+    #[test]
+    fn graph_reset_modes_move_the_branch_and_apply_only_the_requested_changes() -> Result<()> {
+        for mode in [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard] {
+            let repo = tempfile::tempdir()?;
+            let root = repo.path();
+            log_fixture(root)?;
+            let file = root.join("value");
+            let stage = Operation::Stage(vec!["value".into()]);
+            for value in ["target", "tip"] {
+                std::fs::write(&file, value)?;
+                stage.execute(root)?;
+                Operation::Commit(value.into()).execute(root)?;
+            }
+            let target = trim(&run(root, &["rev-parse", "HEAD^"])?);
+            let branch = symbolic_head(root)?;
+            std::fs::write(&file, "index")?;
+            stage.execute(root)?;
+            std::fs::write(&file, "working")?;
+            Operation::ResetCommit {
+                commit: target.clone(),
+                mode,
+            }
+            .execute(root)?;
+            assert_eq!(trim(&run(root, &["rev-parse", "HEAD"])?), target);
+            assert_eq!(symbolic_head(root)?, branch);
+            assert_eq!(
+                trim(&run(root, &["show", ":value"])?),
+                if mode == ResetMode::Soft {
+                    "index"
+                } else {
+                    "target"
+                }
+            );
+            assert_eq!(
+                std::fs::read_to_string(file)?,
+                if mode == ResetMode::Hard {
+                    "target"
+                } else {
+                    "working"
+                }
+            );
+        }
+        Ok(())
     }
 
     #[test]
