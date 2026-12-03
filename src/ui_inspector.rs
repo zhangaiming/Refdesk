@@ -121,6 +121,20 @@ enum FileRow {
     File(Change),
 }
 
+fn directory_selection_target<'a>(
+    rows: &'a [FileRow],
+    selection: &FileSelection,
+) -> Option<(usize, &'a Change)> {
+    let mut files = rows.iter().enumerate().filter_map(|(i, row)| match row {
+        FileRow::Group { .. } => None,
+        FileRow::File(file) => Some((i, file)),
+    });
+    let first = files.clone().next();
+    files
+        .find(|(_, file)| selection.area == Some(file.area) && selection.paths.contains(&file.path))
+        .or(first)
+}
+
 impl FileRow {
     fn range_file(&self, area: Area) -> Option<&Change> {
         match self {
@@ -706,7 +720,7 @@ impl Desk {
                 .button(format!("{}  ×", self.browser.folder))
                 .on_hover_text("清除目录范围");
             if scope.clicked() {
-                self.browser.folder.clear();
+                self.browser.set_folder(String::new());
             }
             scope.context_menu(|ui| {
                 if ui.button("查看历史").clicked() {
@@ -748,7 +762,9 @@ impl Desk {
         let collapsed_groups = ctx
             .data(|data| data.get_temp::<Vec<FileGroup>>(collapsed_groups_id))
             .unwrap_or_default();
-        if query_changed || self.browser.options != options_before {
+        let recursion_changed = self.browser.options.recursive != options_before.recursive;
+        self.browser.reveal_directory_selection |= recursion_changed;
+        if query_changed || (!recursion_changed && self.browser.options != options_before) {
             self.file_selection.clear();
         }
         self.reset_file_scroll |= query_changed || reveal_conflict;
@@ -758,7 +774,30 @@ impl Desk {
             }
             return;
         };
+        if self.browser.reveal_directory_selection && expanded && self.browser.catalog.is_none() {
+            ui.spinner();
+            return;
+        }
         let listing = &result.listing;
+        let mut reveal_row = None;
+        if std::mem::take(&mut self.browser.reveal_directory_selection) {
+            if let Some((row, file)) =
+                directory_selection_target(&listing.rows, &self.file_selection)
+            {
+                reveal_row = Some(row);
+                if self.file_selection.area != Some(file.area)
+                    || !self.file_selection.paths.contains(&file.path)
+                {
+                    self.file_selection.select_single(file);
+                }
+                if self.file.as_ref() != Some(file) {
+                    self.choose_file(ctx, file.clone());
+                }
+            } else {
+                self.file_selection.clear();
+                self.clear_diff();
+            }
+        }
         let files = listing.files.as_slice();
         let state = self.active.as_ref().and_then(|root| self.repos.get(root));
         let status_busy =
@@ -838,7 +877,9 @@ impl Desk {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let list = egui::ScrollArea::vertical().id_salt(("file-list", self.details_busy));
-            let list = if reset_scroll || reveal_conflict {
+            let list = if let Some(row) = reveal_row {
+                list.vertical_scroll_offset(row as f32 * ROW)
+            } else if reset_scroll || reveal_conflict {
                 list.vertical_scroll_offset(0.0)
             } else {
                 list
@@ -1298,7 +1339,7 @@ impl Desk {
             self.tell(format!("无法打开 {}：{error}", path.display()), true);
         }
         if let Some(folder) = folder_choice {
-            self.browser.folder = folder;
+            self.browser.set_folder(folder);
         }
         if let Some((path, dir)) = log_path {
             self.show_path_log(ctx, path, dir);
@@ -1361,6 +1402,33 @@ mod tests {
             left_gitlink: false,
             right_gitlink: false,
         }
+    }
+
+    #[test]
+    fn directory_jump_uses_display_order_and_skips_group_headers() {
+        let rows = [
+            FileRow::Group {
+                name: "已暂存",
+                group: FileGroup::Staged,
+                count: 1,
+            },
+            FileRow::File(change("a", Area::Staged)),
+            FileRow::File(change("z", Area::Unstaged)),
+            FileRow::File(change("a", Area::Unstaged)),
+        ];
+        let selected = FileSelection {
+            area: Some(Area::Unstaged),
+            paths: ["a".into(), "z".into()].into(),
+            anchor: None,
+        };
+        assert_eq!(directory_selection_target(&rows, &selected).unwrap().0, 2);
+        assert_eq!(
+            directory_selection_target(&rows, &FileSelection::default())
+                .unwrap()
+                .0,
+            1
+        );
+        assert!(directory_selection_target(&rows[..1], &selected).is_none());
     }
 
     #[test]

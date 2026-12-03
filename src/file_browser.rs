@@ -273,6 +273,7 @@ impl SearchKey {
 pub(crate) struct Browser {
     pub options: Options,
     pub select_first: bool,
+    pub reveal_directory_selection: bool,
     pub folder: String,
     pub source: Option<(Option<String>, u64)>,
     pub request: u64,
@@ -289,6 +290,13 @@ pub(crate) struct Browser {
     pub log: Option<PathLog>,
 }
 impl Browser {
+    pub fn set_folder(&mut self, folder: String) {
+        if self.folder != folder {
+            self.folder = folder;
+            self.reveal_directory_selection = true;
+        }
+    }
+
     pub fn invalidate(&mut self) {
         self.paths = None;
         self.index_request = 0;
@@ -410,6 +418,7 @@ impl Desk {
         heading(ui, Pane::Directories, "目录树", None);
         self.prepare_browser(ctx, true);
         self.browser.progress(ui);
+        let mut folder = self.browser.folder.clone();
         let mut history = None;
         let root_label = if self.browser.options.recursive {
             "整个仓库"
@@ -418,7 +427,7 @@ impl Desk {
         };
         let root = ui.selectable_label(self.browser.folder.is_empty(), root_label);
         if root.clicked() {
-            self.browser.folder.clear();
+            folder.clear();
         }
         root.context_menu(|ui| {
             if ui.button("查看历史").clicked() {
@@ -431,10 +440,11 @@ impl Desk {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.push_id(&self.active, |ui| {
-                        directory_rows(ui, &paths.dirs, "", &mut self.browser.folder, &mut history)
+                        directory_rows(ui, &paths.dirs, "", &mut folder, &mut history)
                     });
                 });
         }
+        self.browser.set_folder(folder);
         if let Some(path) = history {
             self.show_path_log(ctx, path, true);
         }
@@ -953,6 +963,8 @@ mod tests {
         click(&mut desk, dir, PointerButton::Primary);
         assert_eq!(desk.browser.folder, "docs");
         find(&mut desk, "notes.txt", true);
+        assert_eq!(desk.file.as_ref().unwrap().path, "docs/notes.txt");
+        assert!(desk.file_selection.paths.contains("docs/notes.txt"));
         let visible = frame(&mut desk, vec![]);
         assert!(visible.iter().any(|(s, _)| s == "notes.txt"));
         assert!(!visible.iter().any(|(s, _)| s == "ignored.txt"));
@@ -996,6 +1008,38 @@ mod tests {
             first_frame,
             second_frame
         );
+
+        // The selected file falls below the viewport when the scope widens.
+        let mut paths: Vec<_> = (0..120)
+            .map(|i| entry(&format!("a{i:03}.txt"), 'M'))
+            .collect();
+        paths.push(entry("docs/notes.txt", 'M'));
+        desk.browser.paths = Some(Arc::new(Paths::new(&paths, &[])));
+        desk.file_query.clear();
+        desk.browser.options.sort = Sort::Path;
+        desk.browser.set_folder("docs".into());
+        find(&mut desk, "notes.txt", true);
+        let root_button = find(&mut desk, "整个仓库", false);
+        click(&mut desk, root_button, PointerButton::Primary);
+        let started = Instant::now();
+        loop {
+            let drawn = frame(&mut desk, vec![]);
+            if desk
+                .browser
+                .result
+                .as_ref()
+                .is_some_and(|r| r.listing.files.len() == 121)
+            {
+                assert!(drawn.iter().any(|(s, _)| s == "notes.txt"));
+                assert_eq!(desk.file.as_ref().unwrap().path, "docs/notes.txt");
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(4));
+        }
+        desk.browser.set_folder("empty".into());
+        find(&mut desk, "未找到匹配的文件", true);
+        assert!(desk.file_selection.paths.is_empty());
+        assert!(desk.comparison.is_none());
 
         Ok(())
     }
