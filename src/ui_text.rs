@@ -20,6 +20,18 @@ const CONTEXT_LINES: usize = 5;
 const TEXT_ROW_HEIGHT: f32 = 20.0;
 pub(super) const TEXT_INSET: f32 = 54.0;
 
+// Return points per second. A stationary pointer still advances the selection.
+fn edge_speed(position: f32, min: f32, max: f32) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    let outside = position - position.clamp(min, max);
+    let proximity = outside / 28.0;
+    const MAX_POINTS_PER_SECOND: f32 = 900.0;
+    let depth = proximity.abs().min(1.0);
+    proximity.signum() * depth * (2.0 - depth) * MAX_POINTS_PER_SECOND
+}
+
 #[derive(Clone, Copy, Default)]
 struct TextDiffNavigation {
     offset: f32,
@@ -274,6 +286,29 @@ impl TextView {
                 .any(|side| side.width + 12.0 > body.width() * 0.5 - TEXT_INSET);
             if overflow {
                 body.max.y = (body.bottom() - bar_height).max(body.top());
+            }
+            let mut drag_y = 0.0;
+            if self.interaction.dragging
+                && let Some(selection) = self.interaction.selection
+                && let Some((pos, dt)) = ui.input(|i| {
+                    let pos = i.pointer.interact_pos()?;
+                    (i.pointer.primary_down() && i.pointer.is_decidedly_dragging())
+                        .then_some((pos, i.stable_dt.min(0.05)))
+                })
+            {
+                let bounds = column_rect(body, selection.side);
+                let side = &mut self.horizontal[selection.side.index()];
+                let left = bounds.left() + TEXT_INSET;
+                let dx = edge_speed(pos.x, bounds.left(), bounds.right()) * dt;
+                let max = (side.width + 12.0 - (bounds.right() - left)).max(0.0);
+                let next = (side.offset + dx).clamp(0.0, max);
+                if side.offset != next {
+                    side.offset = next;
+                    ui.ctx().request_repaint();
+                }
+                drag_y = edge_speed(pos.y, body.top(), body.bottom()) * dt;
+            }
+            if overflow {
                 for column in Column::BOTH {
                     self.horizontal[column.index()].show_bar(
                         ui,
@@ -305,30 +340,14 @@ impl TextView {
                 let lead = CONTEXT_LINES.min(visible_rows.saturating_sub(1) / 2);
                 scroll = scroll
                     .vertical_scroll_offset(row.saturating_sub(lead) as f32 * TEXT_ROW_HEIGHT);
+            } else if drag_y != 0.0 {
+                let max = (count as f32 * TEXT_ROW_HEIGHT - body.height()).max(0.0);
+                scroll = scroll
+                    .vertical_scroll_offset((self.navigation.offset + drag_y).clamp(0.0, max));
             }
             let mut value = None;
             ui.spacing_mut().item_spacing.y = 0.0;
             let output = scroll.show_rows(ui, TEXT_ROW_HEIGHT, count, |ui, visible| {
-                if self.interaction.dragging
-                    && ui.input(|i| i.pointer.primary_down())
-                    && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-                {
-                    let edge = TEXT_ROW_HEIGHT.min(body.height() / 3.);
-                    let speed = if pos.y < body.top() + edge {
-                        1.
-                    } else if pos.y > body.bottom() - edge {
-                        -1.
-                    } else {
-                        0.
-                    };
-                    if speed != 0. {
-                        ui.scroll_with_delta(egui::vec2(
-                            0.,
-                            speed * ui.input(|i| i.stable_dt.min(0.05)) * 500.,
-                        ));
-                        ui.ctx().request_repaint();
-                    }
-                }
                 for index in visible {
                     let aligned = changes.zip(rows).map(|(changes, rows)| {
                         let row_index = rows.indices[index];
@@ -391,8 +410,8 @@ impl TextView {
                                 ui.ctx().request_repaint();
                             }
                             if self.interaction.row(
-                                ui, &contents, location, column, index, entry, bounds, origin,
-                                &galley,
+                                ui, &contents, location, column, index, entry, bounds, body,
+                                origin, &galley,
                             ) {
                                 value = Some(entry.1.to_owned());
                             }
@@ -562,6 +581,20 @@ mod tests {
                 .zip(&decorated.rows[0].glyphs)
                 .all(|(plain, decorated)| plain.chr == decorated.chr && plain.pos == decorated.pos)
         );
+    }
+
+    #[test]
+    fn selection_scroll_speed_depends_on_distance_to_edge() {
+        let speed = |x| edge_speed(x, 0., 200.);
+        for x in [0., 1., 100., 199., 200.] {
+            assert_eq!(speed(x), 0.);
+        }
+        assert!(speed(201.) > 0.);
+        assert!(speed(214.) > speed(201.));
+        assert_eq!(speed(214.), 675.);
+        assert_eq!(speed(228.), 900.);
+        assert_eq!(speed(-14.), -speed(214.));
+        assert_eq!(speed(250.), speed(228.));
     }
 
     #[test]

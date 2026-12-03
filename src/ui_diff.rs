@@ -334,6 +334,28 @@ mod tests {
         };
         let before = position(&output, &label, prefix.len() + 2);
         let (start, end, expected) = if scroll {
+            let anchor = position(&output, &label, 6);
+            let inside = pos2(395., anchor.y);
+            let edge = pos2(420., anchor.y);
+            frame(vec![Event::PointerMoved(anchor)]);
+            frame(vec![button(anchor, PointerButton::Primary, true)]);
+            let original = position(&output, &label, 0);
+            frame(vec![Event::PointerMoved(inside)]);
+            assert_eq!(position(&frame(vec![]), &label, 0), original);
+            frame(vec![Event::PointerMoved(edge)]);
+            let first = position(&frame(vec![]), &label, 0);
+            for _ in 0..10 {
+                frame(vec![]);
+            }
+            let held = position(&frame(vec![]), &label, 0);
+            assert!(
+                held.x < first.x,
+                "holding the edge should continue scrolling"
+            );
+            frame(vec![Event::PointerMoved(inside)]);
+            assert_eq!(position(&frame(vec![]), &label, 0).x, held.x);
+            frame(vec![button(inside, PointerButton::Primary, false)]);
+            assert_eq!(position(&frame(vec![]), &label, 0).x, held.x);
             frame(vec![
                 Event::PointerMoved(pos2(150., before.y)),
                 Event::MouseWheel {

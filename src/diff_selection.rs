@@ -236,6 +236,7 @@ impl Interaction {
         index: usize,
         entry: (usize, &str),
         bounds: Rect,
+        viewport: Rect,
         origin: egui::Pos2,
         galley: &egui::Galley,
     ) -> bool {
@@ -267,6 +268,13 @@ impl Interaction {
                 self.chat_message = None;
                 response.request_focus();
             }
+            let pos = pos2(
+                pos.x.clamp(text_left.min(bounds.right()), bounds.right()),
+                pos.y.clamp(
+                    viewport.top(),
+                    (viewport.bottom() - 0.01).max(viewport.top()),
+                ),
+            );
             if self.dragging
                 && pos.y >= bounds.top()
                 && pos.y < bounds.bottom()
