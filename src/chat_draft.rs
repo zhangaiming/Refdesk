@@ -88,7 +88,7 @@ pub(crate) fn current() -> Option<Target> {
                 .next()?
                 .parse()
                 .ok()?,
-        });
+        })
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
