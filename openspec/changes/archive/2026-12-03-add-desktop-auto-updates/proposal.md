@@ -5,6 +5,7 @@ Refdesk 目前需要手动下载和替换发布包。通过现有版本标签 CI
 ## What Changes
 
 - 在 Windows 顶栏和 macOS 应用菜单加入检查更新，启动后也在后台检查。
+- Windows 和 macOS 本地构建默认内置正式发布公钥。
 - 用户确认后下载，显示进度和校验状态，下载完成可立即重启安装或取消并保留缓存。
 - 在版本标签 CI 核验 Windows EXE 和临时签名的 macOS ZIP 后发布 GitHub Release 和 COS 更新清单。
 

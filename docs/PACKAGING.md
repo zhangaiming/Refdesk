@@ -13,7 +13,9 @@
 
 ## GitHub Actions 自动发布
 
-在仓库的「Settings → Secrets and variables → Actions」配置下表。先准备 Secrets，最后设置 `REFDESK_UPDATE_PUBLIC_KEY`，接下来的稳定版标签会触发自动发布。该公钥在构建时进入客户端，发布私钥需持续保管并备份。
+Windows 和 macOS 本地构建都内置正式发布公钥。直接运行 `cargo build --release --locked` 即可启用更新检查。构建时设置非空的 `REFDESK_UPDATE_PUBLIC_KEY` 可覆盖内置公钥。
+
+在仓库的「Settings → Secrets and variables → Actions」配置下表。先准备 Secrets，最后设置 `REFDESK_UPDATE_PUBLIC_KEY`，接下来的稳定版标签会触发自动发布。更换正式发布密钥时，同步更新客户端内置公钥和 GitHub Actions 配置。发布私钥需持续保管并备份。
 
 | 类型 | 名称 | 值 |
 | --- | --- | --- |

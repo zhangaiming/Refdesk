@@ -10,6 +10,16 @@ Refdesk SHALL 在启动时于后台检查更新，并 SHALL 在 Windows 顶栏�
 
 发现新版对话框 SHALL 依次显示「取消」「跳过此版本」「下载更新」三个按钮。
 
+#### Scenario: 本地构建默认信任正式发布
+
+- **WHEN** 本地构建 Windows 或 macOS 版本时，`REFDESK_UPDATE_PUBLIC_KEY` 未设置或为空
+- **THEN** Refdesk SHALL 使用内置正式发布公钥校验更新清单，并 SHALL 在启动时于后台检查更新
+
+#### Scenario: 构建时覆盖发布公钥
+
+- **WHEN** 构建时配置了非空 `REFDESK_UPDATE_PUBLIC_KEY`
+- **THEN** Refdesk SHALL 使用该公钥校验更新清单
+
 #### Scenario: 启动没有可用更新
 
 - **WHEN** 启动检查得到当前版本、较旧版本或网络错误

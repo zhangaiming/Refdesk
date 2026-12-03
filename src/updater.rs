@@ -18,7 +18,7 @@ use std::time::Duration;
 pub(crate) use install::{INSTALL_ARGUMENT, run_installer};
 
 const ORIGIN: &str = "https://refdesk-releases-1302963336.cos.ap-guangzhou.myqcloud.com";
-const PUBLIC_KEY: Option<&str> = option_env!("REFDESK_UPDATE_PUBLIC_KEY");
+const RELEASE_PUBLIC_KEY: &str = "7cf6c98af43c4cd6beabbcdf018a464395b44eddff2c0474af6876a551ac1a28";
 const MANIFEST_LIMIT: u64 = 64 * 1024;
 const PACKAGE_LIMIT: u64 = 512 * 1024 * 1024;
 
@@ -148,7 +148,7 @@ fn agent(connect: u64, total: u64) -> ureq::Agent {
 
 fn check() -> Result<Option<Release>> {
     let platform = Platform::current()?;
-    let key = update_public_key().context("此构建未配置更新签名公钥")?;
+    let key = update_public_key(option_env!("REFDESK_UPDATE_PUBLIC_KEY"));
     decode_hex::<32>(key).context("更新公钥无效")?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let mut response = agent(8, 15)
@@ -166,8 +166,10 @@ fn check() -> Result<Option<Release>> {
     verify_manifest(&data, key, &current, platform)
 }
 
-fn update_public_key() -> Option<&'static str> {
-    PUBLIC_KEY.filter(|key| !key.is_empty())
+fn update_public_key(configured_key: Option<&str>) -> &str {
+    configured_key
+        .filter(|key| !key.is_empty())
+        .unwrap_or(RELEASE_PUBLIC_KEY)
 }
 
 fn cache_dir() -> PathBuf {
@@ -329,7 +331,7 @@ impl Updater {
     pub(crate) fn check(&mut self, ctx: &egui::Context, manual: bool) {
         if let Phase::Checking { manual: visible } = &mut self.phase {
             *visible |= manual;
-        } else if matches!(self.phase, Phase::Idle) && (manual || update_public_key().is_some()) {
+        } else if matches!(self.phase, Phase::Idle) {
             self.phase = Phase::Checking { manual };
             self.work(ctx, || Event::Checked(check()));
         }
@@ -427,6 +429,16 @@ mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::{Value, json};
+
+    #[test]
+    fn update_key_defaults_to_release_key_and_accepts_an_override() {
+        let default = update_public_key(None);
+        assert_eq!(default, RELEASE_PUBLIC_KEY);
+        assert!(decode_hex::<32>(default).is_ok());
+        assert_eq!(update_public_key(Some("")), default);
+        let (_, override_key) = signed_manifest("0.2.8", 10);
+        assert_eq!(update_public_key(Some(&override_key)), override_key);
+    }
 
     fn signed_manifest(version: &str, windows_size: u64) -> (Value, String) {
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();

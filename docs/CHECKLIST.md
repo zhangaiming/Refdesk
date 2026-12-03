@@ -38,7 +38,8 @@
 - [x] 在暖灰绿和冷白蓝核对「取消」「跳过此版本」「下载更新」的按钮顺序。实测点击跳过后写入会话设置，重启略过同一版本，同时保留手动检查入口。自动测试覆盖更新版本仍会提示。
 - [x] Actions 配置通过 actionlint。模拟 COS 与 GitHub 验证先检查公开下载再发布清单，损坏包和旧版重跑均不会覆盖清单。OpenSpec 严格校验通过。
 - [x] 使用标签参数本地生成 macOS arm64 ZIP。解压后核对临时签名、架构和 ZIP 的 SHA-256，并用发布脚本通过产物校验。
-- [ ] 真实 GitHub 标签发布、COS 上传与 Windows 更新界面和亮暗主题待验收。
+- [x] `v0.2.8` 正式标签发布完成，Windows EXE 和 macOS ZIP 的 COS 匿名下载均通过大小及 SHA-256 校验。 [Refdesk CI #33](https://github.com/zhangaiming/Refdesk/actions/runs/46885267865)
+- Windows 实机更新及亮暗主题验收见 [开发清单](TODO.md#后续)。
 
 ## 运行日志
 
