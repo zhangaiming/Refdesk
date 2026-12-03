@@ -239,6 +239,7 @@ impl Interaction {
         origin: egui::Pos2,
         galley: &egui::Galley,
     ) -> bool {
+        let text_left = bounds.left() + crate::ui_text::TEXT_INSET;
         let mut open_line = false;
         let response = ui
             .interact(
@@ -286,7 +287,10 @@ impl Interaction {
                 pos2(x(range.end), bounds.bottom()),
             );
             ui.painter()
-                .with_clip_rect(bounds.intersect(ui.clip_rect()))
+                .with_clip_rect(
+                    Rect::from_min_max(pos2(text_left, bounds.top()), bounds.max)
+                        .intersect(ui.clip_rect()),
+                )
                 .rect_filled(
                     rect,
                     0.,
@@ -294,7 +298,7 @@ impl Interaction {
                 );
         }
         if response.double_clicked()
-            || (response.clicked() && pointer.is_some_and(|p| p.x < origin.x))
+            || (response.clicked() && pointer.is_some_and(|p| p.x < text_left))
         {
             open_line = true;
         }

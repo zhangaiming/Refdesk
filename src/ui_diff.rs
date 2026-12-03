@@ -268,10 +268,21 @@ mod tests {
 
     #[test]
     fn drag_across_text_rows_then_copy_from_the_context_menu() {
+        check_diff_copy(false);
+    }
+
+    #[test]
+    fn copy_line_ending_after_horizontal_scroll() {
+        check_diff_copy(true);
+    }
+
+    fn check_diff_copy(scroll: bool) {
         use egui::{Event, OutputCommand, PointerButton};
         let ctx = egui::Context::default();
         let mut view = TextView::default();
-        let doc = TextDocument::parse(b"abcdef\nuvwxyz\n").unwrap();
+        let prefix = "long ".repeat(if scroll { 80 } else { 0 });
+        let label = format!("{prefix}abcdef");
+        let doc = TextDocument::parse(format!("{label}\nuvwxyz\n").as_bytes()).unwrap();
         let mut compact = false;
         let mut frame = |events| {
             ctx.run(
@@ -315,13 +326,34 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing {label}"))
         };
-        let start = position(&output, "abcdef", 2);
-        let end = position(&output, "uvwxyz", 3);
         let button = |pos, button, pressed| Event::PointerButton {
             pos,
             button,
             pressed,
             modifiers: egui::Modifiers::NONE,
+        };
+        let before = position(&output, &label, prefix.len() + 2);
+        let (start, end, expected) = if scroll {
+            frame(vec![
+                Event::PointerMoved(pos2(150., before.y)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-8000., 0.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let mut output = frame(vec![]);
+            for _ in 0..30 {
+                output = frame(vec![]);
+            }
+            let start = position(&output, &label, prefix.len() + 2);
+            assert!(
+                before.x > 800. && (60.0..400.).contains(&start.x),
+                "{before:?} -> {start:?}"
+            );
+            (start, position(&output, &label, prefix.len() + 6), "cdef")
+        } else {
+            (before, position(&output, "uvwxyz", 3), "cdef\nuvw")
         };
         frame(vec![Event::PointerMoved(start)]);
         frame(vec![button(start, PointerButton::Primary, true)]);
@@ -338,7 +370,7 @@ mod tests {
             out.platform_output
                 .commands
                 .iter()
-                .any(|cmd| matches!(cmd,OutputCommand::CopyText(text) if text=="cdef\nuvw"))
+                .any(|cmd| matches!(cmd,OutputCommand::CopyText(text) if text==expected))
         );
     }
 

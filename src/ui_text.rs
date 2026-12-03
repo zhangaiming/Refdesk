@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 const CONTEXT_LINES: usize = 5;
 const TEXT_ROW_HEIGHT: f32 = 20.0;
+pub(super) const TEXT_INSET: f32 = 54.0;
 
 #[derive(Clone, Copy, Default)]
 struct TextDiffNavigation {
@@ -80,6 +81,46 @@ pub(crate) struct TextView {
     positioned: bool,
     rows: Option<TextRows>,
     interaction: Interaction,
+    horizontal: [HorizontalView; 2],
+}
+
+#[derive(Default)]
+struct HorizontalView {
+    offset: f32,
+    width: f32,
+}
+
+impl HorizontalView {
+    fn show_bar(&mut self, ui: &mut egui::Ui, bounds: Rect, body: Rect, column: Column) {
+        let track = Rect::from_min_max(pos2(bounds.left() + TEXT_INSET, body.bottom()), bounds.max);
+        if !track.is_positive() {
+            return;
+        }
+        let max = (self.width + 12.0 - track.width()).max(0.0);
+        self.offset = self.offset.clamp(0.0, max);
+        if max == 0.0 {
+            return;
+        }
+        if ui.rect_contains_pointer(column_rect(body, column)) {
+            let delta = ui.input_mut(|i| {
+                let delta = i.smooth_scroll_delta.x;
+                i.smooth_scroll_delta.x = 0.0;
+                delta
+            });
+            self.offset = (self.offset - delta).clamp(0.0, max);
+        }
+        let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(track));
+        footer.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let bar = egui::ScrollArea::horizontal()
+            .id_salt(("diff-horizontal", column.index()))
+            .horizontal_scroll_offset(self.offset)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false, true])
+            .show(&mut footer, |ui| {
+                ui.set_min_size(Vec2::new(self.width + 12.0, 1.0))
+            });
+        self.offset = bar.state.offset.x;
+    }
 }
 
 struct TextRows {
@@ -224,7 +265,31 @@ impl TextView {
         };
         let search_jump = self.interaction.toolbar(ui, &contents);
         let location = panel.location;
-        panel.body(ui, &sides, |ui, body| {
+        panel.body(ui, &sides, |ui, panel_rect| {
+            let mut body = panel_rect;
+            let bar_height = egui::style::ScrollStyle::solid().allocated_width() + 2.0;
+            let overflow = self
+                .horizontal
+                .iter()
+                .any(|side| side.width + 12.0 > body.width() * 0.5 - TEXT_INSET);
+            if overflow {
+                body.max.y = (body.bottom() - bar_height).max(body.top());
+                for column in Column::BOTH {
+                    self.horizontal[column.index()].show_bar(
+                        ui,
+                        column_rect(panel_rect, column),
+                        body,
+                        column,
+                    );
+                }
+            } else {
+                for side in &mut self.horizontal {
+                    side.offset = 0.0;
+                }
+            }
+            let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(body));
+            viewport.set_clip_rect(ui.clip_rect().intersect(body));
+            let ui = &mut viewport;
             if !self.positioned
                 && let Some(rows) = rows
             {
@@ -311,8 +376,20 @@ impl TextView {
                             let inline = aligned
                                 .and_then(|(_, inline)| inline)
                                 .map_or(&[][..], |inline| inline[column.index()].as_slice());
-                            let (origin, galley) =
-                                code(ui, bounds, entry, &colors, change, syntax, inline);
+                            let (origin, galley) = code(
+                                ui,
+                                bounds,
+                                entry,
+                                &colors,
+                                change,
+                                (syntax, inline),
+                                self.horizontal[column.index()].offset,
+                            );
+                            let width = &mut self.horizontal[column.index()].width;
+                            if galley.size().x > *width {
+                                *width = galley.size().x;
+                                ui.ctx().request_repaint();
+                            }
                             if self.interaction.row(
                                 ui, &contents, location, column, index, entry, bounds, origin,
                                 &galley,
@@ -349,8 +426,8 @@ fn code(
     (number, text): (usize, &str),
     colors: &Palette,
     change: Option<(ChangeColors, char)>,
-    syntax: &[Span],
-    inline: &[Range<usize>],
+    (syntax, inline): (&[Span], &[Range<usize>]),
+    offset: f32,
 ) -> (egui::Pos2, Arc<egui::Galley>) {
     let gutter = Rect::from_min_max(rect.min, pos2(rect.left() + 49.0, rect.bottom()));
     let (gutter_text, gutter_color) = if let Some((change, sign)) = change {
@@ -372,7 +449,7 @@ fn code(
         FontId::monospace(11.0),
         gutter_color,
     );
-    let x = rect.left() + 54.0;
+    let x = rect.left() + TEXT_INSET;
     let content = Rect::from_min_max(pos2(x, rect.top()), rect.max);
     let inline_background = change.map_or(Color32::TRANSPARENT, |(change, _)| {
         change.background.lerp_to_gamma(change.border, 0.62)
@@ -381,7 +458,7 @@ fn code(
         .painter()
         .with_clip_rect(content.intersect(ui.clip_rect()));
     let galley = painter.layout_job(code_layout(text, colors, syntax, inline, inline_background));
-    let origin = pos2(x, rect.center().y - galley.size().y * 0.5);
+    let origin = pos2(x - offset, rect.center().y - galley.size().y * 0.5);
     painter.galley(origin, galley.clone(), colors.text);
     (origin, galley)
 }
