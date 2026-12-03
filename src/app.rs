@@ -4,7 +4,7 @@ use crate::git::{
     History, HistoryScope, ImmediateChange, Operation, RecoveryState, Reference, RefreshScope,
     Status, StatusScope, Submodule, TargetedRead, TrackingState,
 };
-use crate::history::{HistoryCache, HistoryView, SearchDirection, SearchResult};
+use crate::history::{HistoryCache, HistoryView, SearchDirection, SearchPage};
 use crate::logging::{self, Presentation, ReadLog};
 use crate::settings::{self, Settings, Tool};
 use crate::tasks::{ReadKind, Scheduler};
@@ -48,7 +48,7 @@ enum Event {
     PathLog(u64, Outcome<(Option<String>, Vec<git::PathCommit>)>),
     Added(Outcome<Vec<PathBuf>>, bool),
     History(PathBuf, u64, Result<Option<HistoryView>>),
-    HistorySearch(u64, u64, Outcome<SearchResult>),
+    HistorySearch(u64, u64, Outcome<SearchPage>),
     Status {
         path: PathBuf,
         request: u64,
@@ -395,10 +395,13 @@ impl FileSelection {
 struct HistorySearch {
     request: u64,
     generation: u64,
-    loaded: usize,
     query: String,
     canceled: Arc<AtomicBool>,
-    result: Option<Outcome<usize>>,
+    rows: Vec<usize>,
+    next: Option<usize>,
+    focus_new: bool,
+    exhausted: bool,
+    result: Option<Outcome<SearchPage>>,
 }
 
 pub(crate) struct TrackingDialog {
@@ -1391,29 +1394,69 @@ impl Desk {
             return;
         }
         let generation = history.generation;
-        let loaded = history.summary.loaded;
-        if direction.is_none()
-            && self.history_search.as_ref().is_some_and(|search| {
-                search.query == query
-                    && search.generation == generation
-                    && (search.loaded == loaded || search.result.is_none())
-            })
-        {
-            return;
-        }
         let cache = Arc::clone(&history.cache);
+        let loaded = history.summary.loaded;
+        let same = self
+            .history_search
+            .as_mut()
+            .filter(|s| s.query == query && s.generation == generation);
+        let (start, rows) = if let Some(search) = same {
+            let Some(direction) = direction else { return };
+            let anchor = self.search_row;
+            let target = match direction {
+                SearchDirection::Next => search
+                    .rows
+                    .get(anchor.map_or(0, |row| search.rows.partition_point(|&i| i <= row)))
+                    .copied(),
+                SearchDirection::Previous => {
+                    let idx = anchor.map_or(0, |row| search.rows.partition_point(|&i| i < row));
+                    idx.checked_sub(1)
+                        .and_then(|i| search.rows.get(i))
+                        .or(search.rows.last())
+                        .copied()
+                }
+            };
+            if let Some(row) = target {
+                self.search_row = Some(row);
+                self.scroll_to = Some(row);
+                search.exhausted = false;
+                if search.result.is_none() {
+                    search.focus_new = false;
+                }
+                return;
+            }
+            if search.result.is_none() {
+                if !matches!(
+                    direction,
+                    SearchDirection::Previous
+                ) {
+                    search.focus_new = true;
+                }
+                return;
+            }
+            let Some(start) = search.next else {
+                search.exhausted = true;
+                return;
+            };
+            (start, std::mem::take(&mut search.rows))
+        } else {
+            self.search_row = None;
+            (0, Vec::new())
+        };
         self.cancel_history_search();
         let request = self.next();
         let canceled = Arc::new(AtomicBool::new(false));
         self.history_search = Some(HistorySearch {
             request,
             generation,
-            loaded,
             query: query.into(),
+            rows,
+            next: Some(start),
+            focus_new: true,
+            exhausted: false,
             canceled: Arc::clone(&canceled),
             result: None,
         });
-        let anchor = self.search_row;
         let query = query.to_owned();
         let log = ReadLog::queue("history_search", &path, request);
         self.submit(
@@ -1421,7 +1464,7 @@ impl Desk {
             Work::Latest(ReadKind::HistorySearch, &path, request),
             move || {
                 let started = Instant::now();
-                let result = cache.search(&query, loaded, anchor, direction, &canceled);
+                let result = cache.search_page(&query, start, &canceled);
                 let outcome = match &result {
                     Ok(found) => {
                         tracing::debug!(
@@ -1429,8 +1472,8 @@ impl Desk {
                             request,
                             generation,
                             commits = loaded,
-                            matches = found.count,
-                            located = found.target.is_some(),
+                            matches = found.matches.len(),
+                            has_more = found.next.is_some(),
                             "history_search_finished"
                         );
                         "ok"
@@ -1456,7 +1499,17 @@ impl Desk {
         );
     }
 
-    pub fn history_search_result(&self) -> Option<&Outcome<usize>> {
+    pub fn graph_matches(&self) -> &[usize] {
+        self.history_search
+            .as_ref()
+            .map_or(&[], |s| s.rows.as_slice())
+    }
+
+    pub fn graph_search_exhausted(&self) -> bool {
+        self.history_search.as_ref().is_some_and(|s| s.exhausted)
+    }
+
+    pub fn history_search_result(&self) -> Option<&Outcome<SearchPage>> {
         self.history_search.as_ref()?.result.as_ref()
     }
 
@@ -2637,6 +2690,12 @@ impl Desk {
                                 let cache = Arc::clone(&history.cache);
                                 self.tasks.read(Box::new(move || cache.pause_if_inactive()));
                             }
+                            if let Some(old) = &state.history
+                                && old.generation == history.generation
+                                && old.summary.loaded > history.summary.loaded
+                            {
+                                history.summary = old.summary;
+                            }
                             state.history = Some(history);
                             state.visible_history_request = Some(request);
                         }
@@ -2662,13 +2721,30 @@ impl Desk {
                     if let Some(search) = &mut self.history_search
                         && search.request == request
                     {
-                        search.result = Some(result.map(|result| {
-                            if let Some(row) = result.target {
+                        let mut result = result;
+                        if let Ok(page) = &mut result {
+                            if !page.matches.is_empty()
+                                && let Some(history) = self
+                                    .active
+                                    .as_ref()
+                                    .and_then(|p| self.repos.get_mut(p))
+                                    .and_then(|r| r.history.as_mut())
+                                && history.generation == search.generation
+                                && page.summary.loaded > history.summary.loaded
+                            {
+                                history.summary = page.summary;
+                            }
+                            if search.focus_new
+                                && let Some(&row) = page.matches.first()
+                            {
                                 self.search_row = Some(row);
                                 self.scroll_to = Some(row);
                             }
-                            result.count
-                        }));
+                            search.next = page.next;
+                            search.rows.append(&mut page.matches);
+                            search.exhausted = search.rows.is_empty();
+                        }
+                        search.result = Some(result);
                         tracing::debug!(kind = "history_search", worktree, request, "read_applied");
                     } else {
                         tracing::debug!(kind = "history_search", worktree, request, "read_stale");

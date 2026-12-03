@@ -501,7 +501,8 @@ impl Desk {
                     format!("已加载 {rows} 条提交")
                 } else {
                     match self.history_search_result() {
-                        Some(Ok(count)) => format!("{count} / {rows} 条匹配"),
+                        Some(Ok(_)) if self.graph_search_exhausted() => "没有更多匹配的提交".into(),
+                        Some(Ok(_)) => format!("已找到 {} 条匹配提交", self.graph_matches().len()),
                         Some(Err(error)) => format!("搜索失败：{error}"),
                         None if rows == 0 => "0 / 0 条匹配".into(),
                         None => "搜索中…".into(),

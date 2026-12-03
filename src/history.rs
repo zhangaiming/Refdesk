@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,11 +66,11 @@ pub struct HistoryCache {
     start: HistoryStart,
     active: AtomicBool,
     progress: Mutex<Progress>,
-    search: Mutex<Option<SearchIndex>>,
 }
 
 struct Progress {
     summary: HistorySummary,
+    pages: Vec<HistorySummary>,
     graph: GraphBuilder,
     reader: Option<LogReader>,
     lookahead: Option<Commit>,
@@ -83,16 +83,10 @@ pub enum SearchDirection {
     Previous,
 }
 
-pub struct SearchResult {
-    pub count: usize,
-    pub target: Option<usize>,
-}
-
-struct SearchIndex {
-    query: String,
-    file: File,
-    indexed: usize,
-    count: usize,
+pub struct SearchPage {
+    pub summary: HistorySummary,
+    pub matches: Vec<usize>,
+    pub next: Option<usize>,
 }
 
 impl HistoryCache {
@@ -110,12 +104,12 @@ impl HistoryCache {
                     elapsed_ms: timer.elapsed().as_millis(),
                     ..Default::default()
                 },
+                pages: Vec::new(),
                 graph: GraphBuilder::default(),
                 reader: None,
                 lookahead: None,
                 last_id: None,
             }),
-            search: Mutex::new(None),
         }))
     }
 
@@ -163,8 +157,13 @@ impl HistoryCache {
                 progress.summary.lanes = graph.lanes;
                 progress.summary.has_more = progress.lookahead.is_some();
                 progress.graph = graph;
+                let summary = progress.summary;
+                progress.pages.push(summary);
             }
             progress.summary.elapsed_ms += timer.elapsed().as_millis();
+            if page_count > 0 && page_count < progress.pages.len() {
+                return Ok(progress.pages[page_count - 1]);
+            }
             Ok(progress.summary)
         })();
         if result.is_err() || !progress.summary.has_more || !self.active.load(Ordering::Acquire) {
@@ -216,60 +215,41 @@ impl HistoryCache {
         Ok(None)
     }
 
-    pub fn search(
+    pub fn search_page(
         &self,
         query: &str,
-        loaded: usize,
-        anchor: Option<usize>,
-        direction: Option<SearchDirection>,
+        mut cursor: usize,
         canceled: &AtomicBool,
-    ) -> Result<SearchResult> {
-        let mut search = self.search.lock().expect("history search");
-        if search
-            .as_ref()
-            .is_none_or(|index| index.query != query || index.indexed > loaded)
-        {
-            *search = Some(SearchIndex {
-                query: query.into(),
-                file: tempfile::tempfile()?,
-                indexed: 0,
-                count: 0,
-            });
-        }
-        let index = search.as_mut().expect("search index");
-        while index.indexed < loaded {
+    ) -> Result<SearchPage> {
+        let mut matches = Vec::with_capacity(PAGE);
+        loop {
             ensure!(!canceled.load(Ordering::Relaxed), "提交搜索已取消");
-            let rows = self.read_page(index.indexed / PAGE)?;
-            let first = index.indexed % PAGE;
-            let count = (rows.len() - first).min(loaded - index.indexed);
-            ensure!(count > 0, "提交搜索缓存页不完整");
-            let mut matching = Vec::new();
-            for (offset, row) in rows[first..first + count].iter().enumerate() {
-                if matches_search(&row.commit, &self.info, query) {
-                    matching.extend_from_slice(&((index.indexed + offset) as u64).to_le_bytes());
+            let page = cursor / PAGE;
+            let summary = self.load_through(page + 1, canceled)?;
+            if cursor < summary.loaded {
+                let rows = self.read_page(page)?;
+                for row in &rows[cursor % PAGE..] {
+                    if matches_search(&row.commit, &self.info, query) {
+                        if matches.len() == PAGE {
+                            return Ok(SearchPage {
+                                matches,
+                                summary,
+                                next: Some(cursor),
+                            });
+                        }
+                        matches.push(cursor);
+                    }
+                    cursor += 1;
                 }
             }
-            index.file.seek(SeekFrom::Start(index.count as u64 * 8))?;
-            index.file.write_all(&matching)?;
-            index.count += matching.len() / 8;
-            index.indexed += count;
+            if cursor >= summary.loaded && !summary.has_more {
+                return Ok(SearchPage {
+                    matches,
+                    summary,
+                    next: None,
+                });
+            }
         }
-        let target = match direction {
-            _ if index.count == 0 => None,
-            Some(SearchDirection::Next) => {
-                let at = anchor.map_or(Ok(0), |row| index.bound(row, true))? % index.count;
-                Some(index.row(at)?)
-            }
-            Some(SearchDirection::Previous) => {
-                let at = anchor.map_or(Ok(0), |row| index.bound(row, false))?;
-                Some(index.row(if at == 0 { index.count - 1 } else { at - 1 })?)
-            }
-            None => None,
-        };
-        Ok(SearchResult {
-            count: index.count,
-            target,
-        })
     }
 }
 
@@ -304,29 +284,6 @@ impl Progress {
     fn close_reader(&mut self) {
         self.reader = None;
         self.lookahead = None;
-    }
-}
-
-impl SearchIndex {
-    fn row(&mut self, index: usize) -> Result<usize> {
-        self.file.seek(SeekFrom::Start(index as u64 * 8))?;
-        let mut bytes = [0; 8];
-        self.file.read_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes) as usize)
-    }
-
-    fn bound(&mut self, row: usize, inclusive: bool) -> Result<usize> {
-        let (mut start, mut end) = (0, self.count);
-        while start < end {
-            let mid = start + (end - start) / 2;
-            let entry = self.row(mid)?;
-            if entry < row || (inclusive && entry == row) {
-                start = mid + 1;
-            } else {
-                end = mid;
-            }
-        }
-        Ok(start)
     }
 }
 
@@ -410,23 +367,25 @@ mod tests {
         assert_eq!(cache.load_through(100, &canceled)?.loaded, summary.loaded);
         assert!(!pages.contains_key(&0));
 
-        let result = cache.search(
-            "checkpoint",
-            summary.loaded,
-            None,
-            Some(SearchDirection::Previous),
-            &canceled,
-        )?;
-        assert_eq!(result.count, 2);
-        assert_eq!(result.target, Some(MAIN_COMMITS));
-        let result = cache.search(
-            "checkpoint",
-            summary.loaded,
-            result.target,
-            Some(SearchDirection::Next),
-            &canceled,
-        )?;
-        assert_eq!(result.target, Some(0));
+        let fresh = HistoryCache::open(repo.path(), &HistoryScope::Head, true)?;
+        let sparse = cache.search_page("checkpoint", 0, &canceled)?;
+        assert_eq!(sparse.matches, [0, MAIN_COMMITS]);
+        assert!(sparse.next.is_none());
+        let mut matches = Vec::new();
+        let mut start = 0;
+        loop {
+            let page = fresh.search_page("main history", start, &canceled)?;
+            if page.next.is_some() {
+                assert_eq!(page.matches.len(), 100);
+            }
+            matches.extend(page.matches);
+            let Some(next) = page.next else { break };
+            start = next;
+        }
+        assert_eq!(matches.len(), MAIN_COMMITS - 2);
+        assert!(matches.windows(2).all(|w| w[0] < w[1]));
+        // Searching through the last page still lets normal scrolling append one page.
+        assert_eq!(fresh.load_through(2, &canceled)?.loaded, 200);
         let restored = cache.window(0..2, summary, pages)?;
         assert_eq!(restored.len(), 2);
         assert_eq!(restored[&0][0].commit.id, first_id);

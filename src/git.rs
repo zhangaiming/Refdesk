@@ -33,7 +33,7 @@ impl HistoryScope {
     }
 }
 
-pub const PAGE: usize = 32;
+pub const PAGE: usize = 100;
 pub(crate) const MAX_SNAPSHOT: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
