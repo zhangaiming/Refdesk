@@ -33,6 +33,7 @@ enum Work<'a> {
 
 enum Event {
     FileIndex(u64, Arc<crate::file_browser::Paths>),
+    DirectorySearch(u64, Result<Vec<String>, String>),
     FileSearch(u64, Option<crate::file_browser::SearchResult>),
     FileCatalog(u64, Outcome<Vec<Change>>),
     PathLog(u64, Outcome<(Option<String>, Vec<git::PathCommit>)>),
@@ -1679,6 +1680,24 @@ impl Desk {
         }
     }
 
+    pub(crate) fn search_directories(&mut self, ctx: &egui::Context) {
+        if self.browser.directory_query.trim().is_empty() || self.browser.directory_request != 0 {
+            return;
+        }
+        let (Some(paths), Some(root)) = (self.browser.paths.clone(), self.active.clone()) else {
+            return;
+        };
+        let request = self.next();
+        self.browser.directory_request = request;
+        let query = self.browser.directory_query.clone();
+        let regex = self.browser.directory_regex;
+        self.submit(
+            ctx,
+            Work::Latest(ReadKind::DirectorySearch, &root, request),
+            move || Event::DirectorySearch(request, paths.search_directories(&query, regex)),
+        );
+    }
+
     pub(crate) fn file_search(
         &mut self,
         ctx: &egui::Context,
@@ -2311,6 +2330,11 @@ impl Desk {
                     if request == self.browser.index_request {
                         self.browser.paths = Some(paths);
                         self.select_first_browse_file(ctx);
+                    }
+                }
+                Event::DirectorySearch(request, result) => {
+                    if self.browser.directory_request == request {
+                        self.browser.directory_result = Some(result);
                     }
                 }
                 Event::FileSearch(request, result) => {

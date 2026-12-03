@@ -143,6 +143,7 @@ impl FileQuery {
 pub(crate) struct Paths {
     files: Vec<Change>,
     dirs: BTreeMap<String, Vec<String>>,
+    changed_dirs: BTreeSet<String>,
 }
 impl Paths {
     pub fn new(changes: &[Change], extras: &[Change]) -> Self {
@@ -182,7 +183,49 @@ impl Paths {
         for children in dirs.values_mut() {
             children.sort();
         }
-        Self { files, dirs }
+        let mut changed_dirs = BTreeSet::new();
+        for file in &files {
+            if file.area == crate::git::Area::Commit || file.browse_only() {
+                continue;
+            }
+            changed_dirs.insert(String::new());
+            for path in std::iter::once(file.path.as_str())
+                .chain(file.old_path.as_deref().filter(|_| file.code == 'R'))
+            {
+                let mut current = path;
+                while let Some((parent, _)) = current.rsplit_once('/') {
+                    if changed_dirs.contains(parent) {
+                        break;
+                    }
+                    changed_dirs.insert(parent.to_owned());
+                    current = parent;
+                }
+            }
+        }
+        Self {
+            files,
+            dirs,
+            changed_dirs,
+        }
+    }
+
+    pub fn search_directories(&self, query: &str, regex: bool) -> Result<Vec<String>, String> {
+        let mut pattern = FileQuery::new(
+            query,
+            Options {
+                regex,
+                ..Options::default()
+            },
+        )?;
+        let mut matches: Vec<_> = self
+            .dirs
+            .values()
+            .flatten()
+            .filter_map(|path| pattern.score(path).map(|score| (score, path)))
+            .collect();
+        matches
+            .sort_unstable_by(|(a, path_a), (b, path_b)| b.cmp(a).then_with(|| path_a.cmp(path_b)));
+        Ok(matches.into_iter().map(|(_, path)| path.clone()).collect())
     }
     fn matching(
         &self,
@@ -272,6 +315,10 @@ impl SearchKey {
 #[derive(Default)]
 pub(crate) struct Browser {
     pub options: Options,
+    pub directory_query: String,
+    pub directory_regex: bool,
+    pub directory_request: u64,
+    pub directory_result: Option<Result<Vec<String>, String>>,
     pub select_first: bool,
     pub reveal_directory_selection: bool,
     pub folder: String,
@@ -298,6 +345,8 @@ impl Browser {
     }
 
     pub fn invalidate(&mut self) {
+        self.directory_request = 0;
+        self.directory_result = None;
         self.paths = None;
         self.index_request = 0;
         self.search_key = None;
@@ -424,30 +473,53 @@ impl<'a> DirectoryMenu<'a> {
     }
 }
 
+fn directory_label(
+    ui: &mut egui::Ui,
+    path: &str,
+    name: &str,
+    changed: bool,
+    selected: &mut String,
+    menu: &mut DirectoryMenu,
+) {
+    let mut text = egui::RichText::new(name);
+    if changed {
+        text = text.color(crate::theme::palette(ui.ctx()).removed.foreground);
+    }
+    let response = ui.selectable_label(selected == path, text);
+    if response.clicked() {
+        *selected = path.to_owned();
+    }
+    response.context_menu(|ui| menu.show(ui, path));
+}
+
 fn directory_rows(
     ui: &mut egui::Ui,
-    dirs: &BTreeMap<String, Vec<String>>,
+    paths: &Paths,
     parent: &str,
     selected: &mut String,
     menu: &mut DirectoryMenu,
 ) {
+    let dirs = &paths.dirs;
     let Some(children) = dirs.get(parent) else {
         return;
     };
     for path in children {
         let name = path.rsplit('/').next().unwrap_or(path);
         let label = |ui: &mut egui::Ui, selected: &mut String, menu: &mut DirectoryMenu| {
-            let response = ui.selectable_label(selected == path, name);
-            if response.clicked() {
-                selected.clone_from(path);
-            }
-            response.context_menu(|ui| menu.show(ui, path));
+            directory_label(
+                ui,
+                path,
+                name,
+                paths.changed_dirs.contains(path),
+                selected,
+                menu,
+            );
         };
         if dirs.contains_key(path) {
             let id = ui.make_persistent_id(("dir", path));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
                 .show_header(ui, |ui| label(ui, selected, menu))
-                .body(|ui| directory_rows(ui, dirs, path, selected, menu));
+                .body(|ui| directory_rows(ui, paths, path, selected, menu));
         } else {
             ui.horizontal(|ui| {
                 ui.add_space(ui.spacing().indent);
@@ -459,29 +531,92 @@ fn directory_rows(
 
 impl Desk {
     pub(crate) fn directory_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        heading(ui, Pane::Directories, "目录树", None);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            heading(ui, Pane::Directories, "目录树", None);
+            changed = ui
+                .toggle_value(&mut self.browser.directory_regex, "正则")
+                .on_hover_text("使用正则表达式搜索目录")
+                .changed();
+        });
+        let hint = if self.browser.directory_regex {
+            "目录正则表达式…"
+        } else {
+            "模糊搜索目录…"
+        };
+        changed |= ui
+            .add(
+                crate::ui::filter_field(&mut self.browser.directory_query, hint)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        if changed {
+            self.browser.directory_request = 0;
+            self.browser.directory_result = None;
+        }
         self.prepare_browser(ctx, true);
         self.browser.progress(ui);
-        let mut folder = self.browser.folder.clone();
-        let mut menu = DirectoryMenu::new(self.active.as_deref());
+
         let root_label = if self.browser.options.recursive {
             "整个仓库"
         } else {
             "仓库根目录"
         };
-        let root = ui.selectable_label(self.browser.folder.is_empty(), root_label);
-        if root.clicked() {
-            folder.clear();
-        }
-        root.context_menu(|ui| menu.show(ui, ""));
-        if let Some(paths) = &self.browser.paths {
-            egui::ScrollArea::both()
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.push_id(&self.active, |ui| {
-                        directory_rows(ui, &paths.dirs, "", &mut folder, &mut menu)
+        self.search_directories(ctx);
+        let mut menu = DirectoryMenu::new(self.active.as_deref());
+        let mut folder = self.browser.folder.clone();
+        let paths = self.browser.paths.as_ref();
+        directory_label(
+            ui,
+            "",
+            root_label,
+            paths.is_some_and(|p| p.changed_dirs.contains("")),
+            &mut folder,
+            &mut menu,
+        );
+        if let Some(paths) = paths {
+            if self.browser.directory_query.trim().is_empty() {
+                egui::ScrollArea::both()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.push_id(&self.active, |ui| {
+                            directory_rows(ui, paths, "", &mut folder, &mut menu)
+                        });
                     });
-                });
+            } else {
+                match &self.browser.directory_result {
+                    Some(Ok(rows)) if rows.is_empty() => {
+                        ui.label("未找到匹配的目录");
+                    }
+                    Some(Ok(rows)) => {
+                        let height = ui.spacing().interact_size.y;
+                        egui::ScrollArea::both()
+                            .id_salt(("directory-results", self.browser.directory_request))
+                            .auto_shrink([false, true])
+                            .show_rows(ui, height, rows.len(), |ui, range| {
+                                for path in &rows[range] {
+                                    directory_label(
+                                        ui,
+                                        path,
+                                        path,
+                                        paths.changed_dirs.contains(path),
+                                        &mut folder,
+                                        &mut menu,
+                                    );
+                                }
+                            });
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(
+                            crate::theme::palette(ctx).removed.foreground,
+                            format!("无效的正则表达式：{error}"),
+                        );
+                    }
+                    None => {
+                        ui.spinner();
+                    }
+                }
+            }
         }
         self.browser.set_folder(folder);
         if let Some(action) = menu.action {
@@ -616,6 +751,39 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn directory_status_and_search_include_nested_paths() {
+        let mut renamed = entry("new/renamed", 'R');
+        renamed.old_path = Some("old/sub/file".into());
+        renamed.area = Area::Staged;
+        let mut historical = entry("history/entry", 'M');
+        historical.area = Area::Commit;
+        let paths = Paths::new(
+            &[renamed, historical, entry("src/Nested/file", '?')],
+            &[
+                entry("clean/file", '='),
+                entry("ignored/file", '!'),
+                entry("old/sub/other", '='),
+            ],
+        );
+        assert_eq!(
+            paths.changed_dirs,
+            ["", "new", "old", "old/sub", "src", "src/Nested"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert_eq!(
+            paths.search_directories("nstd", false).unwrap(),
+            ["src/Nested"]
+        );
+        assert_eq!(
+            paths.search_directories("^nested$", true).unwrap(),
+            ["src/Nested"]
+        );
+        assert!(paths.search_directories("[", true).is_err());
     }
 
     #[test]
@@ -916,6 +1084,33 @@ mod tests {
                 );
             }
         };
+        let directory_field = find(&mut desk, "模糊搜索目录…", false);
+        click(&mut desk, directory_field, PointerButton::Primary);
+        frame(&mut desk, vec![Event::Text("dcs".into())]);
+        find(&mut desk, "docs", false);
+        assert_eq!(
+            desk.browser
+                .directory_result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap(),
+            &["docs"]
+        );
+        assert!(desk.file_query.is_empty());
+        for _ in 0..3 {
+            frame(
+                &mut desk,
+                vec![Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        find(&mut desk, "模糊搜索目录…", false);
         for (name, app, visuals) in [
             (
                 "example.cs",
@@ -1035,7 +1230,6 @@ mod tests {
             find(&mut desk, "打开", false);
             find(&mut desk, "打开文件管理器", false);
         }
-        find(&mut desk, "文件管理器", false);
         let log = find(&mut desk, "查看历史", false);
         click(&mut desk, log, PointerButton::Primary);
         assert_eq!(desk.browser.log.as_ref().unwrap().path, "docs/notes.txt");
@@ -1052,6 +1246,7 @@ mod tests {
         frame(&mut desk, vec![]);
         let dir = find(&mut desk, "docs", true);
         click(&mut desk, dir, PointerButton::Secondary);
+        find(&mut desk, "文件管理器", false);
         let log = find(&mut desk, "查看历史", false);
         click(&mut desk, log, PointerButton::Primary);
         let log = desk.browser.log.take().unwrap();
