@@ -81,6 +81,8 @@ struct Progress {
 pub enum SearchDirection {
     Next,
     Previous,
+    NextPage,
+    ScrollPage,
 }
 
 pub struct SearchPage {
@@ -452,6 +454,7 @@ mod tests {
             false,
             Instant::now(),
         );
+        let next_button = std::cell::Cell::new(None);
         let frame = |desk: &mut Desk, events| {
             desk.events(&ctx);
             let output = ctx.run(
@@ -472,6 +475,9 @@ mod tests {
                 .into_iter()
                 .filter_map(|s| match s.shape {
                     egui::Shape::Text(t) => {
+                        if t.galley.job.text == "下一页" {
+                            next_button.set(Some(t.pos + t.galley.size() * 0.5));
+                        }
                         Some(t.galley.job.text.clone())
                     }
                     _ => None,
@@ -534,6 +540,37 @@ mod tests {
         let labels = wait(&mut desk, "checkpoint root")?;
         assert!(labels.iter().any(|s| s == "main history"));
         assert!(!labels.iter().any(|s| s == "checkpoint merge"));
+        desk.search = "main history".into();
+        wait(&mut desk, "已显示 100 条匹配提交")?;
+        let pos = next_button.get().expect("next result page");
+        frame(&mut desk, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &mut desk,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        wait(&mut desk, "已显示 200 条匹配提交")?;
+        let focused = desk.graph_matches()[100];
+        assert_eq!(desk.search_row, Some(focused));
+        frame(
+            &mut desk,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(400., 280.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -3000.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        wait(&mut desk, "已显示 300 条匹配提交")?;
+        assert_eq!(desk.search_row, Some(focused));
         Ok(())
     }
 

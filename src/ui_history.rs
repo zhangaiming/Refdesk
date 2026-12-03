@@ -184,9 +184,10 @@ impl Desk {
         let mut missing_rows = false;
         let scroll = ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            let footer_height = if filtered { CONTROL_HEIGHT + 16.0 } else { 27.0 };
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(("commit-list", self.graph_reset, filtered))
-                .max_height((ui.available_height() - 27.0).max(20.0))
+                .max_height((ui.available_height() - footer_height).max(20.0))
                 .auto_shrink([false, false]);
             let offset = scroll_to.and_then(|index| if filtered { matches.binary_search(&index).ok() } else {Some(index + 1)});
             if let Some(index) = offset {
@@ -525,6 +526,7 @@ impl Desk {
             (first / PAGE).saturating_sub(1)..(last / PAGE + 2)
         };
         ui.add_space(4.0);
+        let mut next_page = false;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if query.is_empty() {
@@ -541,6 +543,9 @@ impl Desk {
                 .color(colors.muted)
                 .small(),
             );
+            if filtered && self.has_more_search_results() {
+                next_page = small_button(ui, "下一页").clicked();
+            }
             if history.is_some() {
                 ui.label(
                     RichText::new(format!("· {} ms", summary.elapsed_ms))
@@ -554,6 +559,10 @@ impl Desk {
                 }
             });
         });
+        let append = filtered
+            && self.has_more_search_results()
+            && remaining <= HISTORY_PREFETCH_DISTANCE
+            && scroll.state.offset.y > 0.0;
         self.report_history_frame(
             history.map(|history| history.generation),
             rows,
@@ -566,6 +575,14 @@ impl Desk {
             !filtered && remaining <= HISTORY_PREFETCH_DISTANCE,
             wanted,
         );
+        if next_page || append {
+            let action = if next_page {
+                SearchDirection::NextPage
+            } else {
+                SearchDirection::ScrollPage
+            };
+            self.request_history_search(ctx, &query, Some(action));
+        }
         match click {
             Some(Click::Worktree) => self.choose_worktree(),
             Some(Click::CommitWorktree) => self.focus_worktree_commit(ctx),

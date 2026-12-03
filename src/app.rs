@@ -1451,6 +1451,7 @@ impl Desk {
                         .or(search.rows.last())
                         .copied()
                 }
+                _ => None,
             };
             if let Some(row) = target {
                 self.search_row = Some(row);
@@ -1464,7 +1465,7 @@ impl Desk {
             if search.result.is_none() {
                 if !matches!(
                     direction,
-                    SearchDirection::Previous
+                    SearchDirection::ScrollPage | SearchDirection::Previous
                 ) {
                     search.focus_new = true;
                 }
@@ -1488,7 +1489,7 @@ impl Desk {
             query: query.into(),
             rows,
             next: Some(start),
-            focus_new: true,
+            focus_new: !matches!(direction, Some(SearchDirection::ScrollPage)),
             exhausted: false,
             canceled: Arc::clone(&canceled),
             result: None,
@@ -1539,6 +1540,12 @@ impl Desk {
         self.history_search
             .as_ref()
             .map_or(&[], |s| s.rows.as_slice())
+    }
+
+    pub fn has_more_search_results(&self) -> bool {
+        self.history_search
+            .as_ref()
+            .is_some_and(|s| s.next.is_some() && matches!(s.result, Some(Ok(_))))
     }
 
     pub fn graph_search_exhausted(&self) -> bool {
