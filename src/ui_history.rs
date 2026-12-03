@@ -47,6 +47,7 @@ impl Desk {
         let colors = theme::palette(ctx);
         let id = ui.make_persistent_id("find-commit");
         let shortcut = self.dialog.is_none()
+            && !crate::ui_inspector::file_control_focused(ctx)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
         let exit_search = !self.search.is_empty()
             && self.dialog.is_none()

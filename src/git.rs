@@ -1616,6 +1616,7 @@ pub enum Operation {
     Stage(Vec<String>),
     Unstage(Vec<String>),
     StageAll,
+    DeleteFiles(Vec<String>),
     DiscardUnstaged,
     DiscardFiles {
         tracked: Vec<String>,
@@ -1874,6 +1875,7 @@ impl Operation {
             };
         }
         let (immediate, readback, refresh) = match self {
+            Self::DeleteFiles(_) => (ImmediateChange::None, None, RefreshScope::STATUS),
             Self::DiscardUnstaged | Self::DiscardFiles { .. } => {
                 let paths = match self {
                     Self::DiscardFiles { tracked, untracked }
@@ -1948,7 +1950,9 @@ impl Operation {
             RefreshScope::BOTH
         } else if matches!(self, Self::Push | Self::PushNewUpstream { .. }) {
             RefreshScope::HISTORY
-        } else if self.requires_idle_worktree() || matches!(self, Self::DiscardFiles { .. }) {
+        } else if self.requires_idle_worktree()
+            || matches!(self, Self::DiscardFiles { .. } | Self::DeleteFiles(_))
+        {
             RefreshScope::STATUS
         } else {
             RefreshScope::default()
@@ -1976,6 +1980,7 @@ impl Operation {
             Self::Stage(_) => "stage",
             Self::Unstage(_) => "unstage",
             Self::StageAll => "stage_all",
+            Self::DeleteFiles(_) => "delete_files",
             Self::DiscardUnstaged | Self::DiscardFiles { .. } => "discard_unstaged",
             Self::Commit(_) => "commit",
             Self::Switch(_) => "switch",
@@ -2045,6 +2050,11 @@ impl Operation {
                 args
             }
             Self::StageAll => vec!["add", "--all", "--", "."],
+            Self::DeleteFiles(paths) => {
+                let targets = deletion_targets(root, paths)?;
+                crate::desktop::move_to_trash(&targets)?;
+                return Ok(format!("已删除 {} 个工作树文件", targets.len()));
+            }
             Self::DiscardUnstaged => {
                 validate_worktree_restore(root)?;
                 vec![
@@ -2264,6 +2274,23 @@ fn validate_worktree_restore(root: &Path) -> Result<()> {
         check_discard_path(root, &file.path, false)?;
     }
     Ok(())
+}
+
+fn deletion_targets(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>> {
+    ensure!(!paths.is_empty(), "没有选中的文件");
+    paths
+        .iter()
+        .map(|path| {
+            let relative = safe_relative(path)?;
+            ensure!(
+                !relative.components().any(|part| part
+                    .as_os_str()
+                    .eq_ignore_ascii_case(std::ffi::OsStr::new(".git"))),
+                "不能删除 Git 元数据"
+            );
+            check_discard_path(root, path, true)
+        })
+        .collect()
 }
 
 fn check_discard_path(root: &Path, path: &str, untracked: bool) -> Result<PathBuf> {
@@ -2935,6 +2962,25 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].old_path.as_deref(), Some("before name.xlsx"));
         assert_eq!(files[0].path, "after name.xlsx");
+    }
+
+    #[test]
+    fn deletion_preflights_every_path_and_excludes_directories_and_git_metadata() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git"))?;
+        std::fs::write(root.join(".git/config"), "test")?;
+        std::fs::write(root.join("文件 one"), "keep")?;
+        let selected = "文件 one".to_owned();
+        assert_eq!(
+            deletion_targets(root, std::slice::from_ref(&selected))?,
+            [root.join(&selected)]
+        );
+        for invalid in [".git/config", ".git", "../escape", "missing"] {
+            assert!(deletion_targets(root, &[selected.clone(), invalid.into()]).is_err());
+            assert!(root.join(&selected).is_file());
+        }
+        Ok(())
     }
 
     #[test]

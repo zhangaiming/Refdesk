@@ -574,6 +574,7 @@ impl Desk {
                                 matches!(
                                     operation,
                                     Operation::Push
+                                        | Operation::DeleteFiles(_)
                                         | Operation::DiscardUnstaged
                                         | Operation::DiscardFiles { .. }
                                         | Operation::Recover { .. }

@@ -928,6 +928,7 @@ mod tests {
         );
         let frame = |desk: &mut Desk, events| {
             desk.events(&ctx);
+            desk.request_operation_followups(&ctx);
             let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -1040,6 +1041,7 @@ mod tests {
             ctx.set_visuals(visuals);
             let row = find(&mut desk, name, true);
             click(&mut desk, row, PointerButton::Secondary);
+            find(&mut desk, "删除", false);
             find(&mut desk, "打开方式", false);
             assert_eq!(
                 frame(&mut desk, vec![])
@@ -1060,6 +1062,66 @@ mod tests {
             click(&mut desk, copy, PointerButton::Primary);
         }
         find(&mut desk, "模糊搜索…", false);
+        let press = |desk: &mut Desk, key| {
+            for pressed in [true, false] {
+                frame(
+                    desk,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                );
+            }
+        };
+        let row = find(&mut desk, "example.cs", true);
+        click(&mut desk, row, PointerButton::Primary);
+        press(&mut desk, egui::Key::Z);
+        assert!(
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation { operation: crate::git::Operation::DiscardFiles {untracked, ..}, .. }) if untracked == ["example.cs"])
+        );
+        press(&mut desk, egui::Key::A);
+        press(&mut desk, egui::Key::D);
+        assert!(
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {operation:crate::git::Operation::DeleteFiles(paths),..}) if paths == ["example.cs","report.CsV"])
+        );
+        for destination in [crate::git::Area::Staged, crate::git::Area::Unstaged] {
+            press(&mut desk, egui::Key::A);
+            press(&mut desk, egui::Key::T);
+            let start = Instant::now();
+            loop {
+                frame(&mut desk, vec![]);
+                let updated = desk.browser.result.as_ref().is_some_and(|r| {
+                    r.listing
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            f.area == destination
+                                && matches!(f.path.as_str(), "example.cs" | "report.CsV")
+                        })
+                        .count()
+                        == 2
+                });
+                if updated && desk.operations.is_empty() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "waiting for both files in {destination:?}"
+                );
+            }
+            let row = find(&mut desk, "example.cs", true);
+            click(&mut desk, row, PointerButton::Primary);
+            assert_eq!(desk.file_selection.area, Some(destination));
+        }
+        press(&mut desk, egui::Key::F);
+        press(&mut desk, egui::Key::D);
+        frame(&mut desk, vec![Event::Text("test".into())]);
+        assert!(desk.dialog.is_none());
+        assert_eq!(desk.file_query, "test");
+        desk.file_query.clear();
         let mode = find(&mut desk, ".*", false);
         click(&mut desk, mode, PointerButton::Primary);
         find(&mut desk, "正则表达式…", false);

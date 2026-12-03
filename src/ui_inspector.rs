@@ -793,6 +793,7 @@ impl Desk {
             chosen,
             external,
             index_operation,
+            delete_paths,
             discard_paths,
             #[cfg(windows)]
             open,
@@ -856,6 +857,19 @@ impl Desk {
         }
         if let (Some(operation), Some(root)) = (index_operation, self.active.clone()) {
             self.operate(ctx, root, operation);
+        }
+        if let (Some(paths), Some(root)) = (delete_paths, self.active.clone()) {
+            let target = if paths.len() == 1 {
+                format!("「{}」", paths[0])
+            } else {
+                format!("这 {} 个文件", paths.len())
+            };
+            self.dialog = Some(Dialog::Operation {
+                root,
+                title: "删除",
+                question: format!("将{target}从工作树移到{TRASH_NAME}？暂存区中的版本会保留。"),
+                operation: Operation::DeleteFiles(paths),
+            });
         }
         if let (Some((tracked, untracked)), Some(root)) = (discard_paths, self.active.clone()) {
             let count = tracked.len() + untracked.len();
@@ -948,21 +962,40 @@ pub(crate) fn file_toolbar(
     });
     edit_exceptions
 }
+fn file_focus_key() -> egui::Id {
+    egui::Id::new("focused-file-control")
+}
+
+fn remember_file_focus(ctx: &egui::Context, response: &egui::Response) {
+    if response.has_focus() {
+        ctx.data_mut(|d| d.insert_temp(file_focus_key(), response.id));
+    }
+}
+
+pub(crate) fn file_control_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused())
+        .is_some_and(|id| ctx.data(|d| d.get_temp::<egui::Id>(file_focus_key()) == Some(id)))
+}
+
 pub(crate) fn file_search_input(ui: &mut egui::Ui, query: &mut String, regex: bool) -> bool {
     let colors = theme::palette(ui.ctx());
-    ui.add(
-        filter_field(
-            query,
-            RichText::new(if regex {
-                "正则表达式…"
-            } else {
-                "模糊搜索…"
-            })
-            .color(colors.subtle),
+    let response = ui
+        .add(
+            filter_field(
+                query,
+                RichText::new(if regex {
+                    "正则表达式…"
+                } else {
+                    "模糊搜索…"
+                })
+                .color(colors.subtle),
+            )
+            .id(ui.id().with("file-search"))
+            .desired_width(f32::INFINITY),
         )
-        .desired_width(f32::INFINITY),
-    )
-    .changed()
+        .on_hover_text(format!("{MULTI_SELECT_MODIFIER}+F 筛选文件"));
+    remember_file_focus(ui.ctx(), &response);
+    response.changed()
 }
 
 #[derive(Default)]
@@ -975,6 +1008,7 @@ pub(crate) struct FileActions {
     pub chosen: Option<Change>,
     external: bool,
     index_operation: Option<Operation>,
+    delete_paths: Option<Vec<String>>,
     discard_paths: Option<(Vec<String>, Vec<String>)>,
     #[cfg(windows)]
     open: Option<String>,
@@ -997,6 +1031,48 @@ pub(crate) struct FileRows<'a> {
     pub status_busy: bool,
     pub status_error: Option<&'a str>,
 }
+#[derive(Clone, Copy)]
+enum FileCommand {
+    ToggleStage,
+    Discard,
+    Delete,
+}
+
+fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
+    let (index, command) = input.events.iter().enumerate().find_map(|(index, event)| {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if !modifiers.matches_exact(egui::Modifiers::COMMAND) {
+            return None;
+        }
+        let command = match key {
+            egui::Key::Z => FileCommand::Discard,
+            egui::Key::D => FileCommand::Delete,
+            egui::Key::T => FileCommand::ToggleStage,
+            _ => return None,
+        };
+        Some((index, command))
+    })?;
+    input.events.remove(index);
+    Some(command)
+}
+
+fn file_action_button(label: impl Into<egui::WidgetText>, key: &str) -> egui::Button<'static> {
+    egui::Button::new(label).shortcut_text(format!("{MULTI_SELECT_MODIFIER}+{key}"))
+}
+
+fn deletable_row(file: &Change) -> bool {
+    file.area != Area::Commit && !file.is_gitlink() && file.code != 'D' && !file.path.ends_with('/')
+}
+
 impl FileRows<'_> {
     pub fn show(
         self,
@@ -1038,8 +1114,11 @@ impl FileRows<'_> {
         #[cfg(windows)]
         let mut open = None;
         let mut index_operation = None;
+        let search_id = ui.id().with("file-search");
+        let mut delete_paths = None;
         let mut discard_paths = None;
         let mut select_all = None;
+        let mut select_all_anchor = None;
         if listing_changed
             && let Some(area) = selection.area
             && !selection.paths.is_empty()
@@ -1207,6 +1286,20 @@ impl FileRows<'_> {
                         }
                         let is_selected =
                             selection.area == Some(area) && selection.paths.contains(&file.path);
+                        let mut command = None;
+                        if response.has_focus()
+                            && ctx.memory(|m| {
+                                m.allows_interaction(response.layer_id) && !m.any_popup_open()
+                            })
+                        {
+                            if ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                            }) {
+                                ctx.memory_mut(|m| m.request_focus(search_id));
+                            } else if worktree && is_selected && can_update_index {
+                                command = ctx.input_mut(file_write_shortcut);
+                            }
+                        }
                         if is_selected || response.hovered() {
                             ui.painter().rect_filled(
                                 rect,
@@ -1316,9 +1409,22 @@ impl FileRows<'_> {
                             }
                             ctx.request_repaint();
                         }
+                        remember_file_focus(&ctx, &response);
                         if response.secondary_clicked() {
                             *chat_target = crate::chat_draft::current();
                         }
+                        let batch = is_selected && selection.paths.len() > 1;
+                        let targets = || {
+                            let candidates = if batch {
+                                files
+                            } else {
+                                std::slice::from_ref(file)
+                            };
+                            candidates.iter().filter(|entry| {
+                                entry.area == area
+                                    && (!batch || selection.paths.contains(&entry.path))
+                            })
+                        };
                         response.context_menu(|ui| {
                             if let Some(root) = root {
                                 let path = root.join(&file.path);
@@ -1400,9 +1506,8 @@ impl FileRows<'_> {
                                 ui.separator();
                             }
                             if can_extend && ui.button(file_select_all_label(area)).clicked() {
-                                selection.select_area(area);
-                                selection.anchor = Some(file.path.clone());
                                 select_all = Some(area);
+                                select_all_anchor = Some(file.path.clone());
                                 response.request_focus();
                                 ui.close_menu();
                             }
@@ -1444,10 +1549,19 @@ impl FileRows<'_> {
                                 open = Some(file.path.clone());
                                 ui.close_menu();
                             }
+                            if worktree
+                                && deletable_row(file)
+                                && ui
+                                    .add_enabled(
+                                        can_update_index && targets().all(deletable_row),
+                                        file_action_button("删除", "D"),
+                                    )
+                                    .clicked()
+                            {
+                                command = Some(FileCommand::Delete);
+                                ui.close_menu();
+                            }
                             if worktree && file.area != Area::Commit && !file.browse_only() {
-                                let batch = selection.area == Some(area)
-                                    && selection.paths.len() > 1
-                                    && selection.paths.contains(&file.path);
                                 let label = if batch {
                                     index_batch_label(area, selection.paths.len())
                                 } else if file.area == Area::Staged {
@@ -1458,49 +1572,28 @@ impl FileRows<'_> {
                                     "暂存".to_owned()
                                 };
                                 if ui
-                                    .add_enabled(can_update_index, egui::Button::new(label))
+                                    .add_enabled(can_update_index, file_action_button(label, "T"))
                                     .clicked()
                                 {
-                                    index_operation = if batch {
-                                        selected_index_operation(files, selection)
-                                    } else {
-                                        file.index_operation()
-                                    };
+                                    command = Some(FileCommand::ToggleStage);
                                     ui.close_menu();
                                 }
                                 if file.can_discard() {
-                                    let selected = files.iter().filter(|entry| {
-                                        entry.can_discard() && selection.paths.contains(&entry.path)
-                                    });
-                                    let count = if batch { selected.clone().count() } else { 1 };
+                                    let count =
+                                        targets().filter(|entry| entry.can_discard()).count();
                                     let label = if count > 1 {
                                         format!("丢弃所选改动 ({count})…")
                                     } else {
                                         "丢弃改动…".to_owned()
                                     };
                                     if ui
-                                        .add_enabled(can_update_index, egui::Button::new(label))
+                                        .add_enabled(
+                                            can_update_index,
+                                            file_action_button(label, "Z"),
+                                        )
                                         .clicked()
                                     {
-                                        let (untracked, tracked) = if batch {
-                                            selected.partition::<Vec<_>, _>(|entry| {
-                                                entry.can_move_to_trash()
-                                            })
-                                        } else if file.can_move_to_trash() {
-                                            (vec![file], Vec::new())
-                                        } else {
-                                            (Vec::new(), vec![file])
-                                        };
-                                        discard_paths = Some((
-                                            tracked
-                                                .into_iter()
-                                                .map(|entry| entry.path.clone())
-                                                .collect::<Vec<_>>(),
-                                            untracked
-                                                .into_iter()
-                                                .map(|entry| entry.path.clone())
-                                                .collect::<Vec<_>>(),
-                                        ));
+                                        command = Some(FileCommand::Discard);
                                         ui.close_menu();
                                     }
                                 }
@@ -1513,6 +1606,33 @@ impl FileRows<'_> {
                                 ui.close_menu();
                             }
                         });
+                        if let Some(action) = command {
+                            match action {
+                                FileCommand::ToggleStage => {
+                                    index_operation = if batch {
+                                        selected_index_operation(files, selection)
+                                    } else {
+                                        file.index_operation()
+                                    }
+                                }
+                                FileCommand::Discard if file.can_discard() || batch => {
+                                    let entries = targets().filter(|f| f.can_discard());
+                                    let (untracked, tracked): (Vec<_>, Vec<_>) =
+                                        entries.partition(|f| f.can_move_to_trash());
+                                    if !tracked.is_empty() || !untracked.is_empty() {
+                                        discard_paths = Some((
+                                            tracked.into_iter().map(|f| f.path.clone()).collect(),
+                                            untracked.into_iter().map(|f| f.path.clone()).collect(),
+                                        ));
+                                    }
+                                }
+                                FileCommand::Delete if targets().all(deletable_row) => {
+                                    delete_paths =
+                                        Some(targets().map(|f| f.path.clone()).collect());
+                                }
+                                _ => {}
+                            }
+                        }
                         let mut tooltip = if let Some(old) = &file.old_path {
                             format!("{old}  →  {}", file.path)
                         } else {
@@ -1531,6 +1651,9 @@ impl FileRows<'_> {
         });
         if let Some(area) = select_all {
             select_file_rows(entries, area, selection);
+            if let Some(anchor) = select_all_anchor {
+                selection.anchor = Some(anchor);
+            }
             ctx.request_repaint();
         }
         FileActions {
@@ -1542,6 +1665,7 @@ impl FileRows<'_> {
             chosen,
             external,
             index_operation,
+            delete_paths,
             discard_paths,
             #[cfg(windows)]
             open,
