@@ -88,6 +88,7 @@ pub(crate) struct Repository {
     history_request: u64,
     history_on_demand: bool,
     draft: String,
+    pub amend_head: Option<String>,
     status_request: u64,
     status_read_scope: Option<StatusScope>,
     operation: OperationCompletion,
@@ -2307,7 +2308,8 @@ impl Desk {
         let active = self.active.as_deref() == Some(path);
         match result {
             Ok((message, after)) => {
-                if let Operation::Commit(message) = &operation {
+                if let Operation::Commit(message) | Operation::Amend { message, .. } = &operation {
+                    state.amend_head = None;
                     let draft = if active {
                         &mut self.editor
                     } else {

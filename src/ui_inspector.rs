@@ -526,11 +526,18 @@ impl Desk {
                     }
                 }
             } else if worktree {
+                let head = self.state().and_then(|s| s.status.as_ref()?.head.clone());
+                let target = self.state().and_then(|s| s.amend_head.clone());
+                let mut amend = target.is_some();
                 commit_message_box(
                     ui,
                     &mut self.editor,
                     egui::Id::new(COMMIT_MESSAGE_ID),
-                    "写下本次提交的说明…",
+                    if amend {
+                        "留空沿用上一提交说明，或输入新说明…"
+                    } else {
+                        "写下本次提交的说明…"
+                    },
                     active.is_some(),
                 );
                 ui.horizontal(|ui| {
@@ -543,14 +550,31 @@ impl Desk {
                         commit = ui
                             .add_enabled(
                                 normal_commit
-                                    && staged > 0
-                                    && !self.editor.trim().is_empty()
+                                    && (if amend {
+                                        target == head
+                                            && (staged > 0 || !self.editor.trim().is_empty())
+                                    } else {
+                                        staged > 0 && !self.editor.trim().is_empty()
+                                    })
                                     && !busy,
                                 egui::Button::new(
-                                    RichText::new("提交").color(colors.accent).strong(),
+                                    RichText::new(if amend { "修订提交" } else { "提交" })
+                                        .color(colors.accent)
+                                        .strong(),
                                 ),
                             )
                             .clicked();
+                        if ui
+                            .add_enabled(
+                                !busy && normal_commit && (head.is_some() || amend),
+                                egui::Checkbox::new(&mut amend, "修订上一提交"),
+                            )
+                            .on_hover_text("git commit --amend：用暂存内容或新说明改写上一提交")
+                            .changed()
+                            && let Some(repo) = active.as_ref().and_then(|r| self.repos.get_mut(r))
+                        {
+                            repo.amend_head = if amend { head.clone() } else { None };
+                        }
                     });
                 });
             } else if let Some(details) = &self.details {
@@ -604,7 +628,12 @@ impl Desk {
             self.respond_to_rebase_message(save);
         }
         if commit && let Some(root) = active {
-            self.operate(ctx, root, Operation::Commit(self.editor.trim().to_owned()));
+            let message = self.editor.trim().to_owned();
+            let operation = match self.state().and_then(|s| s.amend_head.clone()) {
+                Some(head) => Operation::Amend { head, message },
+                None => Operation::Commit(message),
+            };
+            self.operate(ctx, root, operation);
         }
         paint_copy_sha_toast(ctx, toast_id);
     }

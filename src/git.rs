@@ -1623,6 +1623,10 @@ pub enum Operation {
         untracked: Vec<String>,
     },
     Commit(String),
+    Amend {
+        head: String,
+        message: String,
+    },
     Switch(String),
     CheckoutRemote {
         branch: String,
@@ -1828,6 +1832,7 @@ impl Operation {
         matches!(
             self,
             Self::Commit(_)
+                | Self::Amend { .. }
                 | Self::Switch(_)
                 | Self::CheckoutRemote { .. }
                 | Self::Branch(_)
@@ -1917,7 +1922,7 @@ impl Operation {
             Self::Fetch | Self::Push | Self::SetUpstream { .. } | Self::PushNewUpstream { .. } => {
                 (ImmediateChange::None, None, RefreshScope::HISTORY)
             }
-            Self::Commit(_) | Self::CherryPick { .. } => (
+            Self::Commit(_) | Self::Amend { .. } | Self::CherryPick { .. } => (
                 ImmediateChange::None,
                 Some(TargetedRead::Head(HeadUpdate::LocateCommit)),
                 RefreshScope::BOTH,
@@ -1983,6 +1988,7 @@ impl Operation {
             Self::DeleteFiles(_) => "delete_files",
             Self::DiscardUnstaged | Self::DiscardFiles { .. } => "discard_unstaged",
             Self::Commit(_) => "commit",
+            Self::Amend { .. } => "commit_amend",
             Self::Switch(_) => "switch",
             Self::CheckoutRemote { .. } => "checkout_remote",
             Self::Branch(_) | Self::BranchAt { .. } => "branch_create",
@@ -2067,6 +2073,17 @@ impl Operation {
             }
             Self::DiscardFiles { tracked, untracked } => {
                 return discard_files(root, tracked, untracked, crate::desktop::move_to_trash);
+            }
+            Self::Amend { head, message } => {
+                ensure!(
+                    trim(&run(root, &["rev-parse", "--verify", "HEAD"])?) == *head,
+                    "上一提交已变化，请刷新并重新选择修订目标"
+                );
+                if message.is_empty() {
+                    vec!["commit", "--amend", "--no-edit"]
+                } else {
+                    vec!["commit", "--amend", "-m", message]
+                }
             }
             Self::Commit(message) => {
                 ensure!(!message.trim().is_empty(), "请输入提交说明");
@@ -2554,6 +2571,49 @@ mod tests {
         let unstage = Operation::Unstage(vec!["new.txt".into()]);
         state.apply_index_operation(&unstage, Area::Staged, &BTreeSet::new());
         assert!(state.files.contains(&row("new.txt", Area::Unstaged, '?')));
+    }
+
+    #[test]
+    fn amend_can_keep_or_replace_the_message_and_checks_the_target() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        log_fixture(root)?;
+        let commit = || -> Result<String> { Ok(trim(&run(root, &["rev-parse", "HEAD"])?)) };
+        let file = root.join("value");
+        let stage = Operation::Stage(vec!["value".into()]);
+        std::fs::write(&file, "first")?;
+        stage.execute(root)?;
+        Operation::Commit("first".into()).execute(root)?;
+        let parent = commit()?;
+        std::fs::write(&file, "second")?;
+        stage.execute(root)?;
+        Operation::Commit("second\n\nbody".into()).execute(root)?;
+        let previous = commit()?;
+        std::fs::write(&file, "extra")?;
+        stage.execute(root)?;
+        let amend = Operation::Amend {
+            head: previous.clone(),
+            message: String::new(),
+        };
+        amend.execute(root)?;
+        assert_ne!(previous, commit()?);
+        assert!(amend.execute(root).is_err());
+        assert_eq!(
+            trim(&run(root, &["log", "-1", "--format=%B"])?),
+            "second\n\nbody"
+        );
+        assert_eq!(trim(&run(root, &["show", "HEAD:value"])?), "extra");
+        Operation::Amend {
+            head: commit()?,
+            message: "corrected".into(),
+        }
+        .execute(root)?;
+        assert_eq!(
+            trim(&run(root, &["log", "-1", "--format=%B"])?),
+            "corrected"
+        );
+        assert_eq!(trim(&run(root, &["rev-parse", "HEAD^"])?), parent);
+        Ok(())
     }
 
     #[test]
