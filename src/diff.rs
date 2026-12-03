@@ -88,7 +88,7 @@ pub struct WorkbookDiff {
 }
 
 pub(crate) struct TextDocument {
-    text: String,
+    pub(crate) text: String,
     pub lines: Vec<String>,
     pub syntax: OnceLock<Highlight>,
 }

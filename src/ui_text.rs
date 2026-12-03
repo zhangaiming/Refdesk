@@ -2,6 +2,7 @@ use crate::builtin_diff::{
     Cancellation, Column, DiffType, Display, Issue, Side, SideDecoration, Snapshot,
 };
 use crate::diff::{self, Kind, Line, TextChanges, TextDocument};
+use crate::diff_selection::{Contents, Interaction};
 use crate::logging::ReadLog;
 use crate::syntax::{Role, Span};
 use crate::theme::{self, ChangeColors, Palette};
@@ -78,6 +79,7 @@ pub(crate) struct TextView {
     scroll_version: u64,
     positioned: bool,
     rows: Option<TextRows>,
+    interaction: Interaction,
 }
 
 struct TextRows {
@@ -137,6 +139,9 @@ impl TextView {
             .as_ref()
             .is_none_or(|rows| rows.changes_only != changes_only)
         {
+            self.interaction.selection = None;
+            self.interaction.dragging = false;
+            self.interaction.find.missing = false;
             let (indices, blocks) = text_diff_rows(&changes.lines, changes_only);
             self.rows = Some(TextRows {
                 changes_only,
@@ -200,15 +205,26 @@ impl TextView {
             }
         });
 
+        let rows = self.rows.as_ref();
+        let count = rows.map_or_else(
+            || {
+                sides
+                    .iter()
+                    .filter_map(Side::ready)
+                    .map(|doc| doc.lines.len())
+                    .max()
+                    .unwrap_or(0)
+            },
+            |r| r.indices.len(),
+        );
+        let contents = Contents {
+            sides: &sides,
+            aligned: changes.zip(rows).map(|(c, r)| (c, r.indices.as_slice())),
+            count,
+        };
+        let search_jump = self.interaction.toolbar(ui, &contents);
+        let location = panel.location;
         panel.body(ui, &sides, |ui, body| {
-            let raw_count = sides
-                .iter()
-                .filter_map(Side::ready)
-                .map(|text| text.lines.len())
-                .max()
-                .unwrap_or_default();
-            let rows = self.rows.as_ref();
-            let count = rows.map_or(raw_count, |rows| rows.indices.len());
             if !self.positioned
                 && let Some(rows) = rows
             {
@@ -219,7 +235,7 @@ impl TextView {
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(("text-diff", self.scroll_version))
                 .auto_shrink([false, false]);
-            if let Some(row) = jump {
+            if let Some(row) = search_jump.or(jump) {
                 let visible_rows = (body.height() / TEXT_ROW_HEIGHT) as usize;
                 let lead = CONTEXT_LINES.min(visible_rows.saturating_sub(1) / 2);
                 scroll = scroll
@@ -228,15 +244,35 @@ impl TextView {
             let mut value = None;
             ui.spacing_mut().item_spacing.y = 0.0;
             let output = scroll.show_rows(ui, TEXT_ROW_HEIGHT, count, |ui, visible| {
+                if self.interaction.dragging
+                    && ui.input(|i| i.pointer.primary_down())
+                    && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                {
+                    let edge = TEXT_ROW_HEIGHT.min(body.height() / 3.);
+                    let speed = if pos.y < body.top() + edge {
+                        1.
+                    } else if pos.y > body.bottom() - edge {
+                        -1.
+                    } else {
+                        0.
+                    };
+                    if speed != 0. {
+                        ui.scroll_with_delta(egui::vec2(
+                            0.,
+                            speed * ui.input(|i| i.stable_dt.min(0.05)) * 500.,
+                        ));
+                        ui.ctx().request_repaint();
+                    }
+                }
                 for index in visible {
                     let aligned = changes.zip(rows).map(|(changes, rows)| {
                         let row_index = rows.indices[index];
                         (&changes.lines[row_index], changes.inline.get(&row_index))
                     });
                     let line = aligned.map(|(line, _)| line);
-                    let (rect, response) = ui.allocate_exact_size(
+                    let (rect, _) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), TEXT_ROW_HEIGHT),
-                        Sense::click(),
+                        Sense::hover(),
                     );
                     let row = Rect::from_min_max(
                         pos2(body.left(), rect.top()),
@@ -275,12 +311,12 @@ impl TextView {
                             let inline = aligned
                                 .and_then(|(_, inline)| inline)
                                 .map_or(&[][..], |inline| inline[column.index()].as_slice());
-                            code(ui, bounds, entry, &colors, change, syntax, inline);
-                            if response.clicked()
-                                && response
-                                    .interact_pointer_pos()
-                                    .is_some_and(|pointer| bounds.contains(pointer))
-                            {
+                            let (origin, galley) =
+                                code(ui, bounds, entry, &colors, change, syntax, inline);
+                            if self.interaction.row(
+                                ui, &contents, location, column, index, entry, bounds, origin,
+                                &galley,
+                            ) {
                                 value = Some(entry.1.to_owned());
                             }
                         }
@@ -293,9 +329,11 @@ impl TextView {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    response.on_hover_text("单击查看完整行");
                 }
             });
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.interaction.dragging = false;
+            }
             let offset = output.state.offset.y;
             if jump.is_some() || self.navigation.offset != offset {
                 ui.ctx().request_repaint();
@@ -313,7 +351,7 @@ fn code(
     change: Option<(ChangeColors, char)>,
     syntax: &[Span],
     inline: &[Range<usize>],
-) {
+) -> (egui::Pos2, Arc<egui::Galley>) {
     let gutter = Rect::from_min_max(rect.min, pos2(rect.left() + 49.0, rect.bottom()));
     let (gutter_text, gutter_color) = if let Some((change, sign)) = change {
         ui.painter().rect_filled(rect, 0.0, change.background);
@@ -344,7 +382,8 @@ fn code(
         .with_clip_rect(content.intersect(ui.clip_rect()));
     let galley = painter.layout_job(code_layout(text, colors, syntax, inline, inline_background));
     let origin = pos2(x, rect.center().y - galley.size().y * 0.5);
-    painter.galley(origin, galley, colors.text);
+    painter.galley(origin, galley.clone(), colors.text);
+    (origin, galley)
 }
 
 fn code_layout(

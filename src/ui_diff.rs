@@ -75,6 +75,7 @@ impl Desk {
         });
         let was_changes_only = self.settings.changes_only;
         let mut panel = Panel {
+            location: Some(pair),
             changes_only: &mut self.settings.changes_only,
             full_value: &mut self.show_full_line,
             raw_button,
@@ -99,6 +100,7 @@ fn version_title(version: &Version) -> &str {
 }
 
 pub(crate) struct Panel<'a> {
+    pub location: Option<&'a crate::git::Compare>,
     pub changes_only: &'a mut bool,
     pub full_value: &'a mut Option<String>,
     raw_button: Option<&'static str>,
@@ -248,6 +250,82 @@ mod tests {
     use crate::ui_text::TextView;
 
     #[test]
+    fn drag_across_text_rows_then_copy_from_the_context_menu() {
+        use egui::{Event, OutputCommand, PointerButton};
+        let ctx = egui::Context::default();
+        let mut view = TextView::default();
+        let doc = TextDocument::parse(b"abcdef\nuvwxyz\n").unwrap();
+        let mut compact = false;
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), Vec2::new(800., 340.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        view.show_text(
+                            ui,
+                            [Side::Ready(&doc), Side::Ready(&doc)],
+                            None,
+                            &mut Panel {
+                                changes_only: &mut compact,
+                                location: None,
+                                full_value: &mut None,
+                                raw_button: None,
+                                toggle_raw: false,
+                            },
+                        )
+                    });
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let position = |output: &egui::FullOutput, label: &str, index: usize| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(
+                        t.pos
+                            + t.galley
+                                .pos_from_ccursor(egui::text::CCursor::new(index))
+                                .center()
+                                .to_vec2(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let start = position(&output, "abcdef", 2);
+        let end = position(&output, "uvwxyz", 3);
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(start)]);
+        frame(vec![button(start, PointerButton::Primary, true)]);
+        frame(vec![Event::PointerMoved(end)]);
+        frame(vec![button(end, PointerButton::Primary, false)]);
+        frame(vec![button(end, PointerButton::Secondary, true)]);
+        frame(vec![button(end, PointerButton::Secondary, false)]);
+        let menu = frame(vec![]);
+        let copy = position(&menu, "复制", 1);
+        frame(vec![Event::PointerMoved(copy)]);
+        frame(vec![button(copy, PointerButton::Primary, true)]);
+        let out = frame(vec![button(copy, PointerButton::Primary, false)]);
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd,OutputCommand::CopyText(text) if text=="cdef\nuvw"))
+        );
+    }
+
+    #[test]
     fn text_panel_positions_when_comparison_arrives_and_allows_scrolling_away() {
         let changes = TextChanges {
             lines: (1..=100)
@@ -285,6 +363,7 @@ mod tests {
                                 [Side::Ready(&doc), Side::Ready(&doc)],
                                 if ready { Some(&changes) } else { None },
                                 &mut Panel {
+                                    location: None,
                                     changes_only: &mut changes_only,
                                     full_value: &mut None,
                                     raw_button: None,
