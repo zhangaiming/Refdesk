@@ -223,13 +223,16 @@ impl TextView {
                 .rows
                 .as_ref()
                 .map_or((None, None), |rows| self.navigation.targets(&rows.blocks));
-            if ui
-                .add_enabled(targets.0.is_some(), compact_button("↑"))
-                .on_hover_text("上一处变更")
-                .clicked()
-            {
-                jump = targets.0;
+            if let Some(changes) = changes {
+                let summary = if changes.added + changes.removed == 0 {
+                    "文本内容相同".to_owned()
+                } else {
+                    format!("+{}  −{}", changes.added, changes.removed)
+                };
+                ui.label(RichText::new(summary).small().color(colors.muted));
             }
+            let response =
+                ui.add_enabled(changes.is_some(), Checkbox::new(changes_only, "仅显示变更"));
             if ui
                 .add_enabled(targets.1.is_some(), compact_button("↓"))
                 .on_hover_text("下一处变更")
@@ -237,8 +240,13 @@ impl TextView {
             {
                 jump = targets.1;
             }
-            let response =
-                ui.add_enabled(changes.is_some(), Checkbox::new(changes_only, "仅显示变更"));
+            if ui
+                .add_enabled(targets.0.is_some(), compact_button("↑"))
+                .on_hover_text("上一处变更")
+                .clicked()
+            {
+                jump = targets.0;
+            }
             if response.changed() {
                 self.navigation = TextDiffNavigation::default();
                 self.scroll_version += 1;
@@ -247,14 +255,6 @@ impl TextView {
                 if let Some(changes) = changes {
                     self.update_rows(changes, *changes_only);
                 }
-            }
-            if let Some(changes) = changes {
-                let summary = if changes.added + changes.removed == 0 {
-                    "文本内容相同".to_owned()
-                } else {
-                    format!("+{}  −{}", changes.added, changes.removed)
-                };
-                ui.label(RichText::new(summary).small().color(colors.muted));
             }
         });
 

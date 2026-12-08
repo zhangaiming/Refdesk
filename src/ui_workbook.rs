@@ -158,18 +158,12 @@ impl DiffType for SheetView {
                 });
                 return;
             };
-            worksheet_picker().selected_text(name).show_ui(ui, |ui| {
-                for (index, &(name, kind)) in names.iter().enumerate() {
-                    let label = match kind {
-                        Kind::Add => format!("{name} · 新增"),
-                        Kind::Remove => format!("{name} · 删除"),
-                        _ => name.to_owned(),
-                    };
-                    self.selected_by_user |=
-                        ui.selectable_value(&mut selected, index, label).clicked();
-                }
-            });
             if let Some(changes) = changes {
+                ui.label(
+                    egui::RichText::new(format!("全簿 {} 处变化", changes.total))
+                        .small()
+                        .color(colors.muted),
+                );
                 let sheet = &changes.sheets[selected];
                 let count = sheet.change_count();
                 if count > 0 {
@@ -182,12 +176,11 @@ impl DiffType for SheetView {
                         .change(current)
                         .map(|(row, column)| address(row, column))
                         .unwrap_or_default();
-                    if ui
-                        .add_enabled(current > 0, compact_button("↑"))
-                        .on_hover_text("上一处变化")
+                    if small_button(ui, &format!("{location}  {}/{count}", current + 1))
+                        .on_hover_text("定位当前变化")
                         .clicked()
                     {
-                        step = -1;
+                        step = 2;
                     }
                     if ui
                         .add_enabled(current + 1 < count, compact_button("↓"))
@@ -196,19 +189,26 @@ impl DiffType for SheetView {
                     {
                         step = 1;
                     }
-                    if small_button(ui, &format!("{location}  {}/{count}", current + 1))
-                        .on_hover_text("定位当前变化")
+                    if ui
+                        .add_enabled(current > 0, compact_button("↑"))
+                        .on_hover_text("上一处变化")
                         .clicked()
                     {
-                        step = 2;
+                        step = -1;
                     }
                 }
-                ui.label(
-                    egui::RichText::new(format!("全簿 {} 处变化", changes.total))
-                        .small()
-                        .color(colors.muted),
-                );
             }
+            worksheet_picker().selected_text(name).show_ui(ui, |ui| {
+                for (index, &(name, kind)) in names.iter().enumerate() {
+                    let label = match kind {
+                        Kind::Add => format!("{name} · 新增"),
+                        Kind::Remove => format!("{name} · 删除"),
+                        _ => name.to_owned(),
+                    };
+                    self.selected_by_user |=
+                        ui.selectable_value(&mut selected, index, label).clicked();
+                }
+            });
         });
 
         let name = names.get(selected).map(|&(name, _)| name);

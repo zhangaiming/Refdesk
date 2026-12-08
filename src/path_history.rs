@@ -365,21 +365,18 @@ impl Desk {
                     );
                 });
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.strong("差异");
-                    if let Some(f) = &log.file {
-                        ui.label(&f.path);
-                    }
-                });
+                let path = log.file.as_ref().map(|file| file.path.as_str());
                 if let (Some(pair), Some(diff)) = (&log.pair, &mut log.diff) {
                     diff.poll(ctx);
-                    crate::ui_diff::comparison_header(ui, pair);
                     let mut panel = crate::ui_diff::Panel::history(
                         pair,
+                        path,
                         &mut log.changes_only,
                         &mut full_value,
                     );
                     diff.show(ui, &mut panel);
+                } else {
+                    crate::ui_diff::history_title(ui, path);
                 }
             });
         });

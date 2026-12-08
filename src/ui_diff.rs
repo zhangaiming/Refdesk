@@ -13,38 +13,61 @@ impl Desk {
             .and_then(|path| self.settings.matching_tool(path))
             .cloned();
         let format = self.comparison.as_ref().map(builtin_diff::registered);
-        let mut invoke = false;
-        #[cfg(windows)]
-        let mut open = false;
-        crate::ui::view_header(ui, |ui| {
-            crate::ui::heading(ui, crate::layout::Pane::Diff, "差异", None);
-            if let Some(path) = path {
-                ui.add(
-                    egui::Label::new(RichText::new(path).size(12.0).color(colors.muted)).truncate(),
-                )
-                .on_hover_text(path);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                #[cfg(windows)]
-                if self
-                    .file
-                    .as_ref()
-                    .is_some_and(|file| file.code == 'U' && !file.is_gitlink())
-                {
-                    open = small_button(ui, "打开文件")
-                        .on_hover_text("在记事本打开工作树文件")
-                        .clicked();
-                }
-                if let Some(tool) = &tool {
-                    let label = format
-                        .and_then(|format| format.external_label)
-                        .map_or_else(|| format!("{} ↗", tool.name), str::to_owned);
-                    invoke = small_button(ui, &label)
-                        .on_hover_text(&tool.command)
-                        .clicked();
-                }
-            });
+        let tool_label = tool.as_ref().map(|tool| {
+            format
+                .and_then(|format| format.external_label)
+                .map_or_else(|| format!("{} ↗", tool.name), str::to_owned)
         });
+        let header = Header {
+            path,
+            workbench: true,
+            external: tool_label
+                .as_deref()
+                .zip(tool.as_ref().map(|tool| tool.command.as_str())),
+            invoke: false,
+            #[cfg(windows)]
+            conflict: self
+                .file
+                .as_ref()
+                .is_some_and(|file| file.code == 'U' && !file.is_gitlink()),
+            #[cfg(windows)]
+            open: false,
+        };
+        let was_changes_only = self.settings.changes_only;
+        let (toggle_raw, header) =
+            if let (Some(pair), Some(session)) = (&self.comparison, &mut self.diff) {
+                let raw_button = format.filter(|format| format.raw_comparison).map(|_| {
+                    if self.force_text {
+                        "单元格对比"
+                    } else {
+                        "比较原始文件"
+                    }
+                });
+                let mut panel = Panel {
+                    location: Some(pair),
+                    changes_only: &mut self.settings.changes_only,
+                    full_value: &mut self.show_full_line,
+                    raw_button,
+                    toggle_raw: false,
+                    header,
+                };
+                session.show(ui, &mut panel);
+                (panel.toggle_raw, panel.header)
+            } else {
+                let mut header = header;
+                header.show(ui, |_| {});
+                ui.add_space(8.0);
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("从文件列表选择一项来比较").color(colors.muted));
+                });
+                (false, header)
+            };
+        let Header {
+            invoke,
+            #[cfg(windows)]
+            open,
+            ..
+        } = header;
         #[cfg(windows)]
         if open && let Some(path) = path.map(str::to_owned) {
             self.open_conflict_file(&path);
@@ -52,33 +75,7 @@ impl Desk {
         if invoke && let Some(tool) = tool {
             self.external(ctx, tool);
         }
-
-        let (Some(pair), Some(session)) = (&self.comparison, &mut self.diff) else {
-            ui.add_space(8.0);
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("从文件列表选择一项来比较").color(colors.muted));
-            });
-            return;
-        };
-
-        comparison_header(ui, pair);
-        let raw_button = format.filter(|format| format.raw_comparison).map(|_| {
-            if self.force_text {
-                "单元格对比"
-            } else {
-                "比较原始文件"
-            }
-        });
-        let was_changes_only = self.settings.changes_only;
-        let mut panel = Panel {
-            location: Some(pair),
-            changes_only: &mut self.settings.changes_only,
-            full_value: &mut self.show_full_line,
-            raw_button,
-            toggle_raw: false,
-        };
-        session.show(ui, &mut panel);
-        if panel.toggle_raw {
+        if toggle_raw {
             self.force_text = !self.force_text;
             self.request_diff(ctx);
         }
@@ -95,17 +92,92 @@ fn version_title(version: &Version) -> &str {
     }
 }
 
+#[derive(Default)]
+struct Header<'a> {
+    path: Option<&'a str>,
+    workbench: bool,
+    external: Option<(&'a str, &'a str)>,
+    invoke: bool,
+    #[cfg(windows)]
+    conflict: bool,
+    #[cfg(windows)]
+    open: bool,
+}
+
+impl Header<'_> {
+    fn show(&mut self, ui: &mut egui::Ui, controls: impl FnOnce(&mut egui::Ui)) {
+        let workbench = self.workbench;
+        let row = |ui: &mut egui::Ui| {
+            if workbench {
+                crate::ui::heading(ui, crate::layout::Pane::Diff, "差异", None);
+            } else {
+                ui.strong("差异");
+            }
+
+            let bounds = ui.available_rect_before_wrap();
+            let layout = egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+            let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(bounds).layout(layout));
+            #[cfg(windows)]
+            if self.conflict {
+                self.open = small_button(&mut actions, "打开文件")
+                    .on_hover_text("在记事本打开工作树文件")
+                    .clicked();
+            }
+            if let Some((label, command)) = self.external {
+                self.invoke = small_button(&mut actions, label)
+                    .on_hover_text(command)
+                    .clicked();
+            }
+            controls(&mut actions);
+
+            if let Some(path) = self.path {
+                let mut text_bounds = bounds;
+                text_bounds.max.x = actions.min_rect().left() - ui.spacing().item_spacing.x;
+                if text_bounds.width() > 0.0 {
+                    let mut text = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(text_bounds)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let colors = theme::palette(ui.ctx());
+                    text.add(
+                        egui::Label::new(RichText::new(path).size(12.0).color(colors.muted))
+                            .truncate(),
+                    )
+                    .on_hover_text(path);
+                }
+            }
+            ui.advance_cursor_after_rect(actions.min_rect());
+        };
+        if workbench {
+            crate::ui::view_header(ui, row);
+        } else {
+            ui.horizontal_wrapped(row);
+        }
+    }
+}
+
+pub(crate) fn history_title(ui: &mut egui::Ui, path: Option<&str>) {
+    Header {
+        path,
+        ..Default::default()
+    }
+    .show(ui, |_| {});
+}
+
 pub(crate) struct Panel<'a> {
     pub location: Option<&'a crate::git::Compare>,
     pub changes_only: &'a mut bool,
     pub full_value: &'a mut Option<String>,
     raw_button: Option<&'static str>,
     toggle_raw: bool,
+    header: Header<'a>,
 }
 
 impl<'a> Panel<'a> {
     pub(crate) fn history(
         pair: &'a crate::git::Compare,
+        path: Option<&'a str>,
         changes_only: &'a mut bool,
         full_value: &'a mut Option<String>,
     ) -> Self {
@@ -115,15 +187,25 @@ impl<'a> Panel<'a> {
             full_value,
             raw_button: None,
             toggle_raw: false,
+            header: Header {
+                path,
+                ..Default::default()
+            },
         }
     }
+
+    // Controls are added from the right edge in visual right-to-left order.
     pub fn controls(&mut self, ui: &mut egui::Ui, show: impl FnOnce(&mut egui::Ui, &mut bool)) {
-        ui.horizontal(|ui| {
+        let controls = |ui: &mut egui::Ui| {
+            show(ui, self.changes_only);
             if let Some(label) = self.raw_button {
                 self.toggle_raw = small_button(ui, label).clicked();
             }
-            show(ui, self.changes_only);
-        });
+        };
+        self.header.show(ui, controls);
+        if let Some(pair) = self.location {
+            comparison_header(ui, pair);
+        }
     }
 
     pub fn body<T>(
@@ -174,7 +256,7 @@ fn divider(ui: &egui::Ui, rect: Rect) {
     );
 }
 
-pub(crate) fn comparison_header(ui: &mut egui::Ui, pair: &crate::git::Compare) {
+fn comparison_header(ui: &mut egui::Ui, pair: &crate::git::Compare) {
     diff_header(
         ui,
         &format!("旧版本  ·  {}", version_title(&pair.left)),
@@ -303,6 +385,7 @@ mod tests {
                                 full_value: &mut None,
                                 raw_button: None,
                                 toggle_raw: false,
+                                header: Header::default(),
                             },
                         )
                     });
@@ -439,6 +522,7 @@ mod tests {
                                     full_value: &mut None,
                                     raw_button: None,
                                     toggle_raw: false,
+                                    header: Header::default(),
                                 },
                             );
                         });
