@@ -75,7 +75,7 @@ impl Desk {
         let mut head = false;
         let mut next = false;
         let mut previous = false;
-        ui.horizontal_wrapped(|ui| {
+        crate::ui::view_header(ui, |ui| {
             heading(ui, crate::layout::Pane::History, "提交图", None);
             self.repository_toolbar(ui, ctx);
         });

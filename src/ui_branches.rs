@@ -470,7 +470,7 @@ impl Desk {
                 .is_some_and(|root| !self.operations.contains(root));
         let mut new = false;
         let mut action = None;
-        ui.horizontal(|ui| {
+        crate::ui::view_header(ui, |ui| {
             heading(ui, crate::layout::Pane::Branches, "分支", count);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 new = ui

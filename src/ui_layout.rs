@@ -232,6 +232,42 @@ impl Desk {
         }
     }
 
+    pub(crate) fn draw_pane(&mut self, ui: &mut egui::Ui, pane: Pane, ctx: &egui::Context) {
+        crate::ui::view_menu(ui, |ui| {
+            if pane == Pane::Files {
+                if self.browser.options.display_menu(ui) {
+                    self.settings.file_view = self.browser.options;
+                    self.save();
+                }
+                ui.separator();
+            } else if pane == Pane::Repositories {
+                self.repository_menu_options(ui, ctx);
+                ui.separator();
+            }
+            if ui
+                .add_enabled(self.can_toggle_pane(pane), egui::Button::new("隐藏此窗格"))
+                .clicked()
+            {
+                self.apply_layout_action(LayoutAction::Toggle(pane));
+                ui.close_menu();
+            }
+        });
+        match pane {
+            Pane::Repositories => self.repositories_panel(ui, ctx),
+            Pane::Branches => self.branches(ui, ctx),
+            Pane::History => self.history_panel(ui, ctx),
+            Pane::Commit => self.inspector(ui, ctx),
+            Pane::Directories => self.directory_panel(ui, ctx),
+            Pane::Files => self.files(ui, ctx),
+            Pane::Diff => self.diff_panel(ui, ctx),
+            Pane::Output => {
+                if crate::command_history::panel(ui) {
+                    self.toggle_output();
+                }
+            }
+        }
+    }
+
     fn draw_node(
         &mut self,
         ui: &mut egui::Ui,
@@ -344,20 +380,7 @@ impl Desk {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(inner.intersect(ui.clip_rect()));
-                    match pane {
-                        Pane::Repositories => self.repositories_panel(&mut child, &ctx),
-                        Pane::Branches => self.branches(&mut child, &ctx),
-                        Pane::History => self.history_panel(&mut child, &ctx),
-                        Pane::Commit => self.inspector(&mut child, &ctx),
-                        Pane::Directories => self.directory_panel(&mut child, &ctx),
-                        Pane::Files => self.files(&mut child, &ctx),
-                        Pane::Diff => self.diff_panel(&mut child, &ctx),
-                        Pane::Output => {
-                            if crate::command_history::panel(&mut child) {
-                                self.toggle_output();
-                            }
-                        }
-                    }
+                    self.draw_pane(&mut child, *pane, &ctx);
                 }
                 edit.drop_target(ui, rect, *pane);
             }

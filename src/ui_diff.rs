@@ -16,7 +16,7 @@ impl Desk {
         let mut invoke = false;
         #[cfg(windows)]
         let mut open = false;
-        ui.horizontal(|ui| {
+        crate::ui::view_header(ui, |ui| {
             crate::ui::heading(ui, crate::layout::Pane::Diff, "差异", None);
             if let Some(path) = path {
                 ui.add(

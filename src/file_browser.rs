@@ -48,7 +48,7 @@ impl Default for Options {
 }
 
 impl Options {
-    pub fn display_menu(&mut self, ui: &mut egui::Ui) {
+    pub fn display_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let target = if self.tree {
             "以列表形式展示"
         } else {
@@ -57,7 +57,9 @@ impl Options {
         if ui.button(target).clicked() {
             self.tree = !self.tree;
             ui.close_menu();
+            return true;
         }
+        false
     }
 
     pub fn same_filters_and_sort(self, other: Self) -> bool {
@@ -512,7 +514,7 @@ fn directory_rows(
 impl Desk {
     pub(crate) fn directory_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut changed = false;
-        ui.horizontal(|ui| {
+        crate::ui::view_header(ui, |ui| {
             heading(ui, Pane::Directories, "目录树", None);
             changed = ui
                 .toggle_value(&mut self.browser.directory_regex, "正则")
@@ -949,6 +951,7 @@ mod tests {
             false,
             Instant::now(),
         );
+        let preview_pane = std::cell::Cell::new(Pane::Files);
         let menu_center = std::cell::Cell::new(Pos2::ZERO);
         let frame = |desk: &mut Desk, events| {
             desk.events(&ctx);
@@ -979,7 +982,7 @@ mod tests {
                         menu_center.set(
                             ui.available_rect_before_wrap().right_top() + egui::vec2(-12.0, 12.0),
                         );
-                        desk.files(ui, ctx);
+                        desk.draw_pane(ui, preview_pane.get(), ctx);
                     });
                     desk.path_log_window(ctx);
                 },
@@ -1240,7 +1243,7 @@ mod tests {
             click(&mut desk, menu_center.get(), PointerButton::Primary);
             let choice = find(&mut desk, target, false);
             assert!(
-                !frame(&mut desk, vec![])
+                frame(&mut desk, vec![])
                     .iter()
                     .any(|(label, _)| label == "隐藏此窗格")
             );
@@ -1261,7 +1264,8 @@ mod tests {
             assert_eq!(desk.file.as_ref(), Some(&selected));
             if expected_tree {
                 let directory = find(&mut desk, "docs", true);
-                assert!(directory.x < name.x && directory.y < name.y);
+                assert!(directory.x < name.x);
+                assert_eq!(name.y - directory.y, 20.0);
                 click(&mut desk, directory, PointerButton::Primary);
                 find(&mut desk, "ignored.txt", true);
                 assert!(
@@ -1450,35 +1454,71 @@ mod tests {
 
         // The selected file falls below the viewport when the scope widens.
         let mut paths: Vec<_> = (0..120)
-            .map(|i| entry(&format!("a{i:03}.txt"), 'M'))
+            .map(|i| {
+                entry(
+                    &format!("{}/{i:03}/file.txt", if i < 60 { "a" } else { "z" }),
+                    'M',
+                )
+            })
             .collect();
         paths.push(entry("docs/notes.txt", 'M'));
         desk.browser.paths = Some(Arc::new(Paths::new(&paths, &[])));
         desk.file_query.clear();
         desk.browser.options.sort = Sort::Path;
-        desk.browser.set_folder("docs".into());
-        find(&mut desk, "notes.txt", true);
-        let root_button = find(&mut desk, "整个仓库", false);
-        click(&mut desk, root_button, PointerButton::Primary);
-        let started = Instant::now();
-        loop {
-            let drawn = frame(&mut desk, vec![]);
-            if desk
-                .browser
-                .result
-                .as_ref()
-                .is_some_and(|r| r.listing.files.len() == 121)
-            {
-                assert!(drawn.iter().any(|(s, _)| s == "notes.txt"));
-                assert_eq!(desk.file.as_ref().unwrap().path, "docs/notes.txt");
-                break;
+        for tree in [false, true] {
+            desk.browser.options.tree = tree;
+            desk.browser.set_folder("docs".into());
+            find(&mut desk, "notes.txt", true);
+            let root_button = find(&mut desk, "整个仓库", false);
+            click(&mut desk, root_button, PointerButton::Primary);
+            let started = Instant::now();
+            loop {
+                let drawn = frame(&mut desk, vec![]);
+                if desk
+                    .browser
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.listing.files.len() == 121)
+                {
+                    assert!(drawn.iter().any(|(s, _)| s == "notes.txt"));
+                    assert_eq!(desk.file.as_ref().unwrap().path, "docs/notes.txt");
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(4));
             }
-            assert!(started.elapsed() < Duration::from_secs(4));
         }
         desk.browser.set_folder("empty".into());
         find(&mut desk, "未找到匹配的文件", true);
         assert!(desk.file_selection.paths.is_empty());
         assert!(desk.comparison.is_none());
+
+        for pane in Pane::ALL {
+            let sibling = if pane == Pane::Files {
+                Pane::Diff
+            } else {
+                Pane::Files
+            };
+            desk.settings.layout.root = crate::layout::Node::Pane(sibling);
+            desk.reveal_pane(pane);
+            preview_pane.set(pane);
+            frame(&mut desk, vec![]);
+            click(&mut desk, menu_center.get(), PointerButton::Primary);
+            let hide = find(&mut desk, "隐藏此窗格", false);
+            click(&mut desk, hide, PointerButton::Primary);
+            assert_eq!(
+                crate::settings::Settings::load()?.layout.root,
+                crate::layout::Node::Pane(sibling)
+            );
+            desk.apply_layout_action(crate::ui_layout::LayoutAction::Toggle(pane));
+            assert!(crate::settings::Settings::load()?.layout.root.has(pane));
+        }
+        desk.settings.layout.root = crate::layout::Node::Pane(Pane::Files);
+        preview_pane.set(Pane::Files);
+        frame(&mut desk, vec![]);
+        click(&mut desk, menu_center.get(), PointerButton::Primary);
+        let hide = find(&mut desk, "隐藏此窗格", false);
+        click(&mut desk, hide, PointerButton::Primary);
+        assert!(desk.settings.layout.root.has(Pane::Files));
 
         Ok(())
     }

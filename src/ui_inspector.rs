@@ -11,6 +11,7 @@ use eframe::egui::{self, Align, FontId, Layout, Rect, RichText, Sense, UiBuilder
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+const FILE_TREE_ROW_HEIGHT: f32 = 20.0;
 const FILE_NAME_INSET: f32 = 24.0;
 const FILE_RIGHT_INSET: f32 = 7.0;
 const FILE_COLUMN_GAP: f32 = 8.0;
@@ -578,7 +579,7 @@ impl Desk {
             );
             commit_panel.set_clip_rect(ui.clip_rect().intersect(section));
             let ui = &mut commit_panel;
-            ui.horizontal(|ui| {
+            crate::ui::view_header(ui, |ui| {
                 heading(
                     ui,
                     crate::layout::Pane::Commit,
@@ -1084,8 +1085,12 @@ pub(crate) fn file_toolbar(
     main: bool,
 ) -> bool {
     let mut edit_exceptions = false;
-    crate::ui::view_menu(ui, |ui| options.display_menu(ui));
-    crate::ui::file_view_header(ui, |ui| {
+    if !main {
+        crate::ui::view_menu(ui, |ui| {
+            options.display_menu(ui);
+        });
+    }
+    crate::ui::view_header(ui, |ui| {
         if main {
             heading(ui, crate::layout::Pane::Files, "文件", None);
         } else {
@@ -1358,21 +1363,35 @@ impl FileRows<'_> {
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            let row_height = if options.tree {
+                FILE_TREE_ROW_HEIGHT
+            } else {
+                ROW
+            };
+            let group_inset = if options.tree {
+                2.0
+            } else {
+                FILE_GROUP_VERTICAL_INSET
+            };
             let list = egui::ScrollArea::vertical().id_salt(("file-list", details_busy));
             let list = if let Some(row) = reveal_row {
-                list.vertical_scroll_offset(row as f32 * ROW)
+                list.vertical_scroll_offset(row as f32 * row_height)
             } else if reset_scroll {
                 list.vertical_scroll_offset(0.0)
             } else {
                 list
             };
-            list.auto_shrink([false, false])
-                .show_rows(ui, ROW, entries.len(), |ui, visible| {
+            list.auto_shrink([false, false]).show_rows(
+                ui,
+                row_height,
+                entries.len(),
+                |ui, visible| {
                     let name_font = FontId::proportional(13.0);
                     let code_font = FontId::monospace(12.0);
                     let baseline_offset = centered_baseline(ui.painter(), name_font.clone());
                     for index in visible {
-                        let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ROW));
+                        let (_, rect) =
+                            ui.allocate_space(Vec2::new(ui.available_width(), row_height));
                         let painter = ui.painter();
                         let right = rect.right() - FILE_RIGHT_INSET;
                         let baseline = rect.center().y + baseline_offset;
@@ -1412,8 +1431,7 @@ impl FileRows<'_> {
                                 } else {
                                     colors.control
                                 };
-                                let background =
-                                    rect.shrink2(Vec2::new(0.0, FILE_GROUP_VERTICAL_INSET));
+                                let background = rect.shrink2(Vec2::new(0.0, group_inset));
                                 painter.rect_filled(background, 4.0, fill);
                                 let marker = painter.layout_no_wrap(
                                     if collapsed { "+" } else { "-" }.to_owned(),
@@ -1899,7 +1917,8 @@ impl FileRows<'_> {
                         }
                         response.on_hover_text(tooltip);
                     }
-                });
+                },
+            );
         });
         if let Some(area) = select_all {
             select_file_rows(entries, area, selection);

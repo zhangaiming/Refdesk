@@ -529,7 +529,7 @@ const VIEW_MENU_SIZE: f32 = 24.0;
 const VIEW_MENU_INSET: f32 = 2.0;
 
 // Only the title row gives up space to the corner button. The body keeps the full pane width.
-pub(crate) fn file_view_header(ui: &mut egui::Ui, controls: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn view_header<R>(ui: &mut egui::Ui, controls: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let mut bounds = ui.available_rect_before_wrap();
     bounds.max.x = (bounds.right().min(ui.clip_rect().right())
         - VIEW_MENU_SIZE
@@ -542,12 +542,13 @@ pub(crate) fn file_view_header(ui: &mut egui::Ui, controls: impl FnOnce(&mut egu
             .max_rect(bounds),
     );
     header.set_clip_rect(ui.clip_rect().intersect(bounds));
-    header.horizontal_wrapped(controls);
+    let result = header.horizontal_wrapped(controls).inner;
     let mut rect = header.min_rect();
     rect.max.y = rect
         .bottom()
         .max(rect.top() + VIEW_MENU_SIZE + VIEW_MENU_INSET);
     ui.advance_cursor_after_rect(rect);
+    result
 }
 
 pub(crate) fn view_menu(ui: &egui::Ui, items: impl FnOnce(&mut egui::Ui)) -> egui::Response {
@@ -1017,6 +1018,24 @@ impl Desk {
         }
     }
 
+    pub(crate) fn repository_menu_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui
+            .add(Checkbox::new(
+                &mut self.settings.prefetch_history,
+                "后台预读其他仓库的提交图",
+            ))
+            .on_hover_text("当前仓库优先。其他已登记仓库逐个预读日志，子模块在打开时加载。")
+            .changed()
+        {
+            self.save();
+        }
+        ui.separator();
+        if ui.button("添加当前仓库的 worktree").clicked() {
+            self.discover_worktrees(ctx);
+            ui.close_menu();
+        }
+    }
+
     pub(crate) fn repositories_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let colors = theme::palette(ctx);
         const REPO_ROW_HEIGHT: f32 = 23.0;
@@ -1045,7 +1064,7 @@ impl Desk {
                 0.0
             }
         };
-        ui.horizontal(|ui| {
+        view_header(ui, |ui| {
             heading(
                 ui,
                 crate::layout::Pane::Repositories,
@@ -1057,25 +1076,7 @@ impl Desk {
                 if add.clicked() {
                     self.choose_repository(ctx);
                 }
-                add.context_menu(|ui| {
-                    if ui
-                        .add(Checkbox::new(
-                            &mut self.settings.prefetch_history,
-                            "后台预读其他仓库的提交图",
-                        ))
-                        .on_hover_text(
-                            "当前仓库优先。其他已登记仓库逐个预读日志，子模块在打开时加载。",
-                        )
-                        .changed()
-                    {
-                        self.save();
-                    }
-                    ui.separator();
-                    if ui.button("添加当前仓库的 worktree").clicked() {
-                        self.discover_worktrees(ctx);
-                        ui.close_menu();
-                    }
-                });
+                add.context_menu(|ui| self.repository_menu_options(ui, ctx));
             });
         });
         let splitter_id = ui.id().with("repository-splitter");

@@ -167,15 +167,13 @@ pub(crate) fn panel(ui: &mut egui::Ui) -> bool {
     let colors = crate::theme::palette(ui.ctx());
     let filter = ui.id().with("writes-only");
     let mut writes = ui.data(|d| d.get_temp::<bool>(filter)).unwrap_or(false);
-    let hide = ui
-        .horizontal(|ui| {
-            let title = crate::ui::heading(ui, crate::layout::Pane::Output, "输出", None);
-            if ui.checkbox(&mut writes, "仅写操作").changed() {
-                ui.data_mut(|d| d.insert_temp(filter, writes));
-            }
-            title.double_clicked()
-        })
-        .inner;
+    let hide = crate::ui::view_header(ui, |ui| {
+        let title = crate::ui::heading(ui, crate::layout::Pane::Output, "输出", None);
+        if ui.checkbox(&mut writes, "仅写操作").changed() {
+            ui.data_mut(|d| d.insert_temp(filter, writes));
+        }
+        title.double_clicked()
+    });
     let entries: Vec<_> = ENTRIES
         .lock()
         .unwrap()
