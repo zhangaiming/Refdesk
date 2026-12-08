@@ -123,26 +123,28 @@ pub(crate) struct DirectoryKey {
 
 pub(crate) type FoldedDirectories = Arc<BTreeSet<DirectoryKey>>;
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) enum FileRow {
     Directory {
         key: DirectoryKey,
         label: String,
         depth: usize,
-        folded: bool,
+        end: usize,
     },
     Group {
         name: &'static str,
         group: FileGroup,
         count: usize,
+        end: usize,
     },
     File(Change, usize),
 }
 
 pub(crate) fn directory_selection_target<'a>(
-    rows: &'a [FileRow],
+    rows: impl Iterator<Item = &'a FileRow> + Clone,
     selection: &FileSelection,
 ) -> Option<(usize, &'a Change)> {
-    let mut files = rows.iter().enumerate().filter_map(|(i, row)| match row {
+    let mut files = rows.enumerate().filter_map(|(i, row)| match row {
         FileRow::Group { .. } | FileRow::Directory { .. } => None,
         FileRow::File(file, _) => Some((i, file)),
     });
@@ -192,14 +194,7 @@ impl<'a> FileTree<'a> {
         node.files.push(file);
     }
 
-    fn append(
-        self,
-        rows: &mut Vec<FileRow>,
-        parent: &str,
-        depth: usize,
-        group: Option<FileGroup>,
-        folded_dirs: &FoldedDirectories,
-    ) {
+    fn append(self, rows: &mut Vec<FileRow>, parent: &str, depth: usize, group: Option<FileGroup>) {
         for (name, mut directory) in self.directories {
             let mut label = name.to_owned();
             while directory.files.is_empty()
@@ -216,16 +211,21 @@ impl<'a> FileTree<'a> {
                 format!("{parent}/{label}")
             };
             let key = DirectoryKey { group, path };
-            let folded = folded_dirs.contains(&key);
+            let header = rows.len();
             // Children follow their directory in the virtualized row list.
             rows.push(FileRow::Directory {
                 key: key.clone(),
                 label,
                 depth,
-                folded,
+                end: 0,
             });
-            if !folded {
-                directory.append(rows, &key.path, depth + 1, group, folded_dirs);
+            directory.append(rows, &key.path, depth + 1, group);
+            let end = rows.len();
+            if let FileRow::Directory {
+                end: subtree_end, ..
+            } = &mut rows[header]
+            {
+                *subtree_end = end;
             }
         }
         rows.extend(
@@ -238,16 +238,20 @@ impl<'a> FileTree<'a> {
 }
 
 impl DirectoryKey {
+    fn descendants<'a>(&'a self, files: &'a [Change]) -> impl Iterator<Item = &'a Change> + Clone {
+        files.iter().filter(|file| {
+            self.group.is_none_or(|group| FileGroup::of(file) == group)
+                && file
+                    .path
+                    .strip_prefix(&self.path)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
+
     fn fold_subtree(&self, files: &[Change], folded: &mut FoldedDirectories) {
         let dirs = Arc::make_mut(folded);
         dirs.insert(self.clone());
-        let prefix = format!("{}/", self.path);
-        for file in files {
-            if !file.path.starts_with(&prefix)
-                || self.group.is_some_and(|group| FileGroup::of(file) != group)
-            {
-                continue;
-            }
+        for file in self.descendants(files) {
             let mut path = file.path.trim_end_matches('/');
             while let Some((parent, _)) = path.rsplit_once('/') {
                 if parent.len() <= self.path.len() {
@@ -270,43 +274,37 @@ impl DirectoryKey {
     }
 }
 
-fn listing_rows(
-    files: &[Change],
-    grouped: bool,
-    collapsed_groups: &[FileGroup],
-    tree: bool,
-    folder: &str,
-    folded_dirs: &FoldedDirectories,
-) -> Vec<FileRow> {
+fn listing_rows(files: &[Change], grouped: bool, tree: bool, folder: &str) -> Vec<FileRow> {
     let mut rows = Vec::with_capacity(files.len() + 2);
     let mut append = |section: Option<(&'static str, FileGroup)>| {
         let selected = files
             .iter()
             .filter(|file| section.is_none_or(|(_, group)| FileGroup::of(file) == group));
+        let header = rows.len();
         if let Some((name, group)) = section {
             let count = selected.clone().count();
             if count == 0 {
                 return;
             }
-            rows.push(FileRow::Group { name, group, count });
-            if collapsed_groups.contains(&group) {
-                return;
-            }
+            rows.push(FileRow::Group {
+                name,
+                group,
+                count,
+                end: 0,
+            });
         }
         if tree {
             let mut root = FileTree::default();
             for file in selected {
                 root.insert(file, folder);
             }
-            root.append(
-                &mut rows,
-                folder,
-                0,
-                section.map(|(_, group)| group),
-                folded_dirs,
-            );
+            root.append(&mut rows, folder, 0, section.map(|(_, group)| group));
         } else {
             rows.extend(selected.cloned().map(|file| FileRow::File(file, 0)));
+        }
+        let end = rows.len();
+        if let Some(FileRow::Group { end: group_end, .. }) = rows.get_mut(header) {
+            *group_end = end;
         }
     };
     if grouped {
@@ -327,19 +325,12 @@ fn listing_rows(
 
 pub(crate) struct FileListing {
     pub files: std::sync::Arc<Vec<Change>>,
-    pub(crate) rows: Vec<FileRow>,
+    rows: Vec<FileRow>,
     directories: HashMap<String, Vec<usize>>,
 }
 impl FileListing {
     pub fn new(files: std::sync::Arc<Vec<Change>>, key: &crate::file_browser::SearchKey) -> Self {
-        let rows = listing_rows(
-            &files,
-            key.grouped,
-            &key.collapsed,
-            key.options.tree,
-            &key.folder,
-            &key.folded_dirs,
-        );
+        let rows = listing_rows(&files, key.grouped, key.options.tree, &key.folder);
         let mut directories = HashMap::<String, Vec<usize>>::new();
         if !key.options.tree {
             for (i, file) in files.iter().enumerate() {
@@ -355,26 +346,100 @@ impl FileListing {
     }
 }
 
-fn selected_index_operation(files: &[Change], selection: &FileSelection) -> Option<Operation> {
-    let area = selection.area?;
+// The full row order belongs to the search result. Only indexes change when the user folds rows.
+#[derive(Default)]
+pub(crate) struct RowVisibility {
+    request: Option<u64>,
+    directories: FoldedDirectories,
+    groups: Vec<FileGroup>,
+    indices: Option<Arc<Vec<usize>>>,
+}
+
+impl RowVisibility {
+    pub fn rows<'a>(
+        &mut self,
+        listing: &'a FileListing,
+        request: u64,
+        directories: &FoldedDirectories,
+        groups: &[FileGroup],
+    ) -> VisibleRows<'a> {
+        if self.request != Some(request)
+            || !Arc::ptr_eq(&self.directories, directories)
+            || self.groups != groups
+        {
+            self.indices = if directories.is_empty() && groups.is_empty() {
+                None
+            } else {
+                let mut indices = Vec::new();
+                let mut i = 0;
+                while i < listing.rows.len() {
+                    indices.push(i);
+                    i = match &listing.rows[i] {
+                        FileRow::Directory { key, end, .. } if directories.contains(key) => *end,
+                        FileRow::Group { group, end, .. } if groups.contains(group) => *end,
+                        _ => i + 1,
+                    };
+                }
+                Some(Arc::new(indices))
+            };
+            self.request = Some(request);
+            self.directories = directories.clone();
+            self.groups = groups.to_vec();
+        }
+        VisibleRows {
+            rows: &listing.rows,
+            indices: self.indices.clone(),
+        }
+    }
+}
+
+pub(crate) struct VisibleRows<'a> {
+    rows: &'a [FileRow],
+    indices: Option<Arc<Vec<usize>>>,
+}
+
+impl<'a> VisibleRows<'a> {
+    fn len(&self) -> usize {
+        self.indices
+            .as_ref()
+            .map_or(self.rows.len(), |indices| indices.len())
+    }
+    fn row(&self, index: usize) -> &'a FileRow {
+        let source_index = self
+            .indices
+            .as_ref()
+            .map_or(index, |indices| indices[index]);
+        &self.rows[source_index]
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &'a FileRow> + Clone + '_ {
+        (0..self.len()).map(|index| self.row(index))
+    }
+}
+
+fn batch_index_operation<'a>(
+    area: Area,
+    files: impl Iterator<Item = &'a Change>,
+) -> Option<Operation> {
     let operation = match area {
         Area::Staged => Operation::Unstage,
         Area::Unstaged => Operation::Stage,
         Area::Commit => return None,
     };
     let paths: BTreeSet<_> = files
-        .iter()
-        .filter(|file| {
-            !file.browse_only() && file.area == area && selection.paths.contains(&file.path)
-        })
+        .filter(|file| file.area == area && !file.browse_only())
         .flat_map(Change::index_paths)
         .cloned()
         .collect();
     (!paths.is_empty()).then(|| operation(paths.into_iter().collect()))
 }
 
-fn select_file_range(rows: &[FileRow], end: usize, area: Area, selection: &mut FileSelection) {
-    let Some(file) = rows[end].range_file(area) else {
+fn select_file_range<'a>(
+    rows: impl Iterator<Item = &'a FileRow> + Clone,
+    end: usize,
+    area: Area,
+    selection: &mut FileSelection,
+) {
+    let Some(file) = rows.clone().nth(end).and_then(|row| row.range_file(area)) else {
         return;
     };
     selection.select_area(area);
@@ -382,20 +447,27 @@ fn select_file_range(rows: &[FileRow], end: usize, area: Area, selection: &mut F
         .anchor
         .as_deref()
         .and_then(|path| {
-            rows.iter()
+            rows.clone()
                 .position(|row| row.range_file(area).is_some_and(|file| file.path == path))
         })
         .unwrap_or_else(|| {
             selection.anchor = Some(file.path.clone());
             end
         });
-    select_file_rows(&rows[start.min(end)..=start.max(end)], area, selection);
+    select_file_rows(
+        rows.skip(start.min(end)).take(start.abs_diff(end) + 1),
+        area,
+        selection,
+    );
 }
 
-fn select_file_rows(rows: &[FileRow], area: Area, selection: &mut FileSelection) {
+fn select_file_rows<'a>(
+    rows: impl Iterator<Item = &'a FileRow>,
+    area: Area,
+    selection: &mut FileSelection,
+) {
     selection.select_area(area);
     selection.paths = rows
-        .iter()
         .filter_map(|row| row.range_file(area))
         .map(|file| file.path.clone())
         .collect();
@@ -409,25 +481,36 @@ fn file_chat_paths(
     head: Option<&str>,
 ) -> String {
     let batch = selection.area == Some(clicked.area) && selection.paths.contains(&clicked.path);
-    let line = |file: &Change| {
-        let pair = crate::git::compare(file, details, head);
-        let (path, version) = if matches!(pair.right, crate::git::Version::Empty) {
-            (pair.left_path, pair.left)
-        } else {
-            (pair.right_path, pair.right)
-        };
-        match crate::chat_draft::version_label(&version) {
-            Some(label) => format!("{path}（版本：{label}）"),
-            None => path,
-        }
-    };
     if !batch {
-        return line(clicked);
+        return chat_path_lines(std::iter::once(clicked), details, head);
     }
+    chat_path_lines(
+        files
+            .iter()
+            .filter(|file| file.area == clicked.area && selection.paths.contains(&file.path)),
+        details,
+        head,
+    )
+}
+
+fn chat_path_lines<'a>(
+    files: impl Iterator<Item = &'a Change>,
+    details: Option<&crate::git::Details>,
+    head: Option<&str>,
+) -> String {
     files
-        .iter()
-        .filter(|file| file.area == clicked.area && selection.paths.contains(&file.path))
-        .map(line)
+        .map(|file| {
+            let pair = crate::git::compare(file, details, head);
+            let (path, version) = if matches!(pair.right, crate::git::Version::Empty) {
+                (pair.left_path, pair.left)
+            } else {
+                (pair.right_path, pair.right)
+            };
+            match crate::chat_draft::version_label(&version) {
+                Some(label) => format!("{path}（版本：{label}）"),
+                None => path,
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -888,7 +971,7 @@ impl Desk {
             self.file_selection.clear();
         }
         self.reset_file_scroll |= query_changed || reveal_conflict;
-        let Some(result) = self.file_search(ctx, collapsed_groups.clone()) else {
+        let Some(result) = self.file_search(ctx) else {
             if self.active.is_some() {
                 ui.spinner();
             }
@@ -898,11 +981,16 @@ impl Desk {
             ui.spinner();
             return;
         }
-        let listing = &result.listing;
+        let visible = self.browser.visibility.rows(
+            &result.listing,
+            self.browser.search_request,
+            &self.browser.folded_dirs,
+            &collapsed_groups,
+        );
         let mut reveal_row = None;
         if std::mem::take(&mut self.browser.reveal_directory_selection) {
             if let Some((row, file)) =
-                directory_selection_target(&listing.rows, &self.file_selection)
+                directory_selection_target(visible.iter(), &self.file_selection)
             {
                 reveal_row = Some(row);
                 if self.file_selection.area != Some(file.area)
@@ -925,6 +1013,7 @@ impl Desk {
             root: self.active.as_deref(),
             settings: &self.settings,
             selection: &mut self.file_selection,
+            visible,
             folded_dirs: &mut self.browser.folded_dirs,
             details: self.details.as_ref(),
             head: state
@@ -969,9 +1058,7 @@ impl Desk {
             log_path,
             chosen,
             external,
-            index_operation,
-            delete_paths,
-            discard_paths,
+            operation,
             #[cfg(windows)]
             open,
         } = actions;
@@ -1032,47 +1119,50 @@ impl Desk {
         if let Some(path) = open {
             self.open_conflict_file(&path);
         }
-        if let (Some(operation), Some(root)) = (index_operation, self.active.clone()) {
-            self.operate(ctx, root, operation);
-        }
-        if let (Some(paths), Some(root)) = (delete_paths, self.active.clone()) {
-            let target = if paths.len() == 1 {
-                format!("「{}」", paths[0])
-            } else {
-                format!("这 {} 个文件", paths.len())
-            };
-            self.dialog = Some(Dialog::Operation {
-                root,
-                title: "删除",
-                question: format!("将{target}从工作树移到{TRASH_NAME}？暂存区中的版本会保留。"),
-                operation: Operation::DeleteFiles(paths),
-            });
-        }
-        if let (Some((tracked, untracked)), Some(root)) = (discard_paths, self.active.clone()) {
-            let count = tracked.len() + untracked.len();
-            let target = match (tracked.as_slice(), untracked.as_slice()) {
-                ([path], []) | ([], [path]) => format!("「{path}」的改动"),
-                _ => format!("这 {count} 个文件的改动"),
-            };
-            let mut question = format!("丢弃{target}？");
-            if !tracked.is_empty() {
-                question.push_str(&format!(
-                    "\n{} 个已跟踪文件将恢复到暂存区中的版本，未暂存改动无法撤销。",
-                    tracked.len()
-                ));
+        let (Some(operation), Some(root)) = (operation, self.active.clone()) else {
+            return;
+        };
+        match operation {
+            Operation::DeleteFiles(paths) => {
+                let target = if paths.len() == 1 {
+                    format!("「{}」", paths[0])
+                } else {
+                    format!("这 {} 个文件", paths.len())
+                };
+                self.dialog = Some(Dialog::Operation {
+                    root,
+                    title: "删除",
+                    question: format!("将{target}从工作树移到{TRASH_NAME}？暂存区中的版本会保留。"),
+                    operation: Operation::DeleteFiles(paths),
+                });
             }
-            if !untracked.is_empty() {
-                question.push_str(&format!(
-                    "\n{} 个未跟踪文件将移到{TRASH_NAME}。",
-                    untracked.len()
-                ));
+            Operation::DiscardFiles { tracked, untracked } => {
+                let count = tracked.len() + untracked.len();
+                let target = match (tracked.as_slice(), untracked.as_slice()) {
+                    ([path], []) | ([], [path]) => format!("「{path}」的改动"),
+                    _ => format!("这 {count} 个文件的改动"),
+                };
+                let mut question = format!("丢弃{target}？");
+                if !tracked.is_empty() {
+                    question.push_str(&format!(
+                        "\n{} 个已跟踪文件将恢复到暂存区中的版本，未暂存改动无法撤销。",
+                        tracked.len()
+                    ));
+                }
+                if !untracked.is_empty() {
+                    question.push_str(&format!(
+                        "\n{} 个未跟踪文件将移到{TRASH_NAME}。",
+                        untracked.len()
+                    ));
+                }
+                self.dialog = Some(Dialog::Operation {
+                    root,
+                    operation: Operation::DiscardFiles { tracked, untracked },
+                    title: "丢弃改动",
+                    question,
+                });
             }
-            self.dialog = Some(Dialog::Operation {
-                root,
-                operation: Operation::DiscardFiles { tracked, untracked },
-                title: "丢弃改动",
-                question,
-            });
+            other => self.operate(ctx, root, other),
         }
     }
 }
@@ -1189,9 +1279,7 @@ pub(crate) struct FileActions {
     log_path: Option<(String, bool)>,
     pub chosen: Option<Change>,
     external: bool,
-    index_operation: Option<Operation>,
-    delete_paths: Option<Vec<String>>,
-    discard_paths: Option<(Vec<String>, Vec<String>)>,
+    operation: Option<Operation>,
     #[cfg(windows)]
     open: Option<String>,
 }
@@ -1200,6 +1288,7 @@ pub(crate) struct FileRows<'a> {
     pub root: Option<&'a std::path::Path>,
     pub settings: &'a crate::settings::Settings,
     pub selection: &'a mut FileSelection,
+    pub visible: VisibleRows<'a>,
     pub folded_dirs: &'a mut FoldedDirectories,
     pub details: Option<&'a crate::git::Details>,
     pub head: Option<&'a str>,
@@ -1248,8 +1337,97 @@ fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
     Some(command)
 }
 
-fn file_action_button(label: impl Into<egui::WidgetText>, key: &str) -> egui::Button<'static> {
-    egui::Button::new(label).shortcut_text(format!("{MULTI_SELECT_MODIFIER}+{key}"))
+fn file_write_menu(
+    ui: &mut egui::Ui,
+    targets: &[&Change],
+    clicked: Option<&Change>,
+    enabled: bool,
+) -> Option<FileCommand> {
+    let first = *targets.first()?;
+    if first.area == Area::Commit {
+        return None;
+    }
+    let count = targets.len();
+    let button = |ui: &mut egui::Ui, label: String, key: &str, allowed| {
+        let mut button = egui::Button::new(label);
+        if clicked.is_some() {
+            button = button.shortcut_text(format!("{MULTI_SELECT_MODIFIER}+{key}"));
+        }
+        let pressed = ui.add_enabled(enabled && allowed, button).clicked();
+        if pressed {
+            ui.close_menu();
+        }
+        pressed
+    };
+    if clicked.is_none_or(deletable_row) {
+        let label = if clicked.is_none() {
+            format!("删除目录内文件 ({count})…")
+        } else {
+            "删除".into()
+        };
+        if button(ui, label, "D", targets.iter().copied().all(deletable_row)) {
+            return Some(FileCommand::Delete);
+        }
+    }
+    let index_count = targets.iter().filter(|file| !file.browse_only()).count();
+    if index_count > 0 && clicked.is_none_or(|file| !file.browse_only()) {
+        let label = match clicked {
+            None if first.area == Area::Staged => format!("取消暂存目录内文件 ({index_count})"),
+            None => format!("暂存目录内文件 ({index_count})"),
+            Some(_) if count > 1 => index_batch_label(first.area, index_count),
+            Some(file) if file.area == Area::Staged => "取消暂存".into(),
+            Some(file) if file.code == 'U' => "暂存解决结果".into(),
+            Some(_) => "暂存".into(),
+        };
+        if button(ui, label, "T", true) {
+            return Some(FileCommand::ToggleStage);
+        }
+    }
+    let discard_count = targets.iter().filter(|file| file.can_discard()).count();
+    if discard_count > 0 && clicked.is_none_or(Change::can_discard) {
+        let label = if clicked.is_none() {
+            format!("丢弃目录内改动 ({discard_count})…")
+        } else if discard_count > 1 {
+            format!("丢弃所选改动 ({discard_count})…")
+        } else {
+            "丢弃改动…".into()
+        };
+        if button(ui, label, "Z", true) {
+            return Some(FileCommand::Discard);
+        }
+    }
+    None
+}
+
+impl FileCommand {
+    fn operation(self, targets: &[&Change]) -> Option<Operation> {
+        let first = *targets.first()?;
+        if first.area == Area::Commit {
+            return None;
+        }
+        match self {
+            Self::ToggleStage if targets.len() == 1 => first.index_operation(),
+            Self::ToggleStage => batch_index_operation(first.area, targets.iter().copied()),
+            Self::Discard => {
+                let (untracked, tracked): (Vec<_>, Vec<_>) = targets
+                    .iter()
+                    .copied()
+                    .filter(|file| file.can_discard())
+                    .partition(|file| file.can_move_to_trash());
+                (!tracked.is_empty() || !untracked.is_empty()).then(|| Operation::DiscardFiles {
+                    tracked: tracked.into_iter().map(|file| file.path.clone()).collect(),
+                    untracked: untracked
+                        .into_iter()
+                        .map(|file| file.path.clone())
+                        .collect(),
+                })
+            }
+            Self::Delete if targets.iter().copied().all(deletable_row) => Some(
+                Operation::DeleteFiles(targets.iter().map(|file| file.path.clone()).collect()),
+            ),
+            Self::Delete => None,
+        }
+    }
 }
 
 fn deletable_row(file: &Change) -> bool {
@@ -1270,6 +1448,7 @@ impl FileRows<'_> {
             root,
             settings,
             selection,
+            visible: entries,
             folded_dirs,
             details,
             head,
@@ -1297,10 +1476,8 @@ impl FileRows<'_> {
         let mut external = false;
         #[cfg(windows)]
         let mut open = None;
-        let mut index_operation = None;
+        let mut operation = None;
         let search_id = ui.id().with("file-search");
-        let mut delete_paths = None;
-        let mut discard_paths = None;
         let mut select_all = None;
         let mut select_all_anchor = None;
         if listing_changed
@@ -1329,13 +1506,12 @@ impl FileRows<'_> {
         if worktree && let Some(error) = status_error {
             ui.colored_label(colors.removed.foreground, error);
         }
-        let entries = listing.rows.as_slice();
         if let Some(error) = result.error.as_deref() {
             ui.colored_label(
                 colors.removed.foreground,
                 format!("无效的正则表达式：{error}"),
             );
-        } else if entries.is_empty() {
+        } else if entries.len() == 0 {
             if !query.is_empty()
                 || !folder.is_empty()
                 || options
@@ -1395,8 +1571,10 @@ impl FileRows<'_> {
                         let painter = ui.painter();
                         let right = rect.right() - FILE_RIGHT_INSET;
                         let baseline = rect.center().y + baseline_offset;
-                        let (file, depth) = match &entries[index] {
-                            FileRow::Group { name, group, count } => {
+                        let (file, depth) = match entries.row(index) {
+                            FileRow::Group {
+                                name, group, count, ..
+                            } => {
                                 let response = ui
                                     .interact(rect, collapsed_groups_id.with(name), Sense::click())
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1472,11 +1650,9 @@ impl FileRows<'_> {
                                 continue;
                             }
                             FileRow::Directory {
-                                key,
-                                label,
-                                depth,
-                                folded,
+                                key, label, depth, ..
                             } => {
+                                let folded = folded_dirs.contains(key);
                                 let response = ui.interact(
                                     rect,
                                     ui.id().with(("file-dir", root, key.group, &key.path)),
@@ -1491,7 +1667,7 @@ impl FileRows<'_> {
                                 });
                                 if response.clicked() {
                                     let dirs = Arc::make_mut(folded_dirs);
-                                    if *folded {
+                                    if folded {
                                         dirs.remove(key);
                                     } else {
                                         dirs.insert(key.clone());
@@ -1508,7 +1684,7 @@ impl FileRows<'_> {
                                 icon.rect = Rect::from_center_size(center, Vec2::splat(12.0));
                                 egui::collapsing_header::paint_default_icon(
                                     ui,
-                                    if *folded { 0.0 } else { 1.0 },
+                                    if folded { 0.0 } else { 1.0 },
                                     &icon,
                                 );
                                 let painter = ui.painter();
@@ -1521,8 +1697,35 @@ impl FileRows<'_> {
                                     (right - x).max(0.0),
                                 );
                                 paint_baseline(painter, x, baseline, label, colors.text);
+                                if response.secondary_clicked() {
+                                    *chat_target = crate::chat_draft::current();
+                                }
                                 response.on_hover_text(&key.path).context_menu(|ui| {
                                     directory_menu.show(ui, &key.path);
+                                    let targets: Vec<_> = key.descendants(files).collect();
+                                    if let Some(target) = *chat_target
+                                        && ui
+                                            .add_enabled(
+                                                chat_pending.is_none(),
+                                                egui::Button::new("询问ChatGPT"),
+                                            )
+                                            .clicked()
+                                    {
+                                        *chat_pending = Some(target.paste(
+                                            chat_path_lines(targets.iter().copied(), details, head),
+                                            ctx.clone(),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                    if worktree {
+                                        ui.separator();
+                                        if let Some(command) =
+                                            file_write_menu(ui, &targets, None, can_update_index)
+                                        {
+                                            operation = command.operation(&targets);
+                                        }
+                                    }
+
                                     ui.separator();
                                     if ui.button("折叠全部").clicked() {
                                         key.fold_subtree(files, folded_dirs);
@@ -1540,7 +1743,7 @@ impl FileRows<'_> {
                         let row_id = ui.id().with((root, &file.path, file.area));
                         let response = ui.interact(rect, row_id, Sense::click());
                         let area = file.area;
-                        let can_extend = entries[index].range_file(area).is_some();
+                        let can_extend = entries.row(index).range_file(area).is_some();
                         if can_extend
                             && response.has_focus()
                             && ctx.memory(|memory| memory.allows_interaction(response.layer_id))
@@ -1657,7 +1860,7 @@ impl FileRows<'_> {
                             let extend_range = can_extend && modifiers.shift;
                             let toggle_selection = modifiers.command;
                             if extend_range {
-                                select_file_range(entries, index, area, selection);
+                                select_file_range(entries.iter(), index, area, selection);
                                 chosen = Some(file.clone());
                             } else if toggle_selection {
                                 selection.select_area(area);
@@ -1690,10 +1893,13 @@ impl FileRows<'_> {
                             } else {
                                 std::slice::from_ref(file)
                             };
-                            candidates.iter().filter(|entry| {
-                                entry.area == area
-                                    && (!batch || selection.paths.contains(&entry.path))
-                            })
+                            candidates
+                                .iter()
+                                .filter(|entry| {
+                                    entry.area == area
+                                        && (!batch || selection.paths.contains(&entry.path))
+                                })
+                                .collect::<Vec<_>>()
                         };
                         response.context_menu(|ui| {
                             if let Some(root) = root {
@@ -1820,53 +2026,10 @@ impl FileRows<'_> {
                                 ui.close_menu();
                             }
                             if worktree
-                                && deletable_row(file)
-                                && ui
-                                    .add_enabled(
-                                        can_update_index && targets().all(deletable_row),
-                                        file_action_button("删除", "D"),
-                                    )
-                                    .clicked()
+                                && let Some(action) =
+                                    file_write_menu(ui, &targets(), Some(file), can_update_index)
                             {
-                                command = Some(FileCommand::Delete);
-                                ui.close_menu();
-                            }
-                            if worktree && file.area != Area::Commit && !file.browse_only() {
-                                let label = if batch {
-                                    index_batch_label(area, selection.paths.len())
-                                } else if file.area == Area::Staged {
-                                    "取消暂存".to_owned()
-                                } else if file.code == 'U' {
-                                    "暂存解决结果".to_owned()
-                                } else {
-                                    "暂存".to_owned()
-                                };
-                                if ui
-                                    .add_enabled(can_update_index, file_action_button(label, "T"))
-                                    .clicked()
-                                {
-                                    command = Some(FileCommand::ToggleStage);
-                                    ui.close_menu();
-                                }
-                                if file.can_discard() {
-                                    let count =
-                                        targets().filter(|entry| entry.can_discard()).count();
-                                    let label = if count > 1 {
-                                        format!("丢弃所选改动 ({count})…")
-                                    } else {
-                                        "丢弃改动…".to_owned()
-                                    };
-                                    if ui
-                                        .add_enabled(
-                                            can_update_index,
-                                            file_action_button(label, "Z"),
-                                        )
-                                        .clicked()
-                                    {
-                                        command = Some(FileCommand::Discard);
-                                        ui.close_menu();
-                                    }
-                                }
+                                command = Some(action);
                             }
                             if settings.matching_tool(&file.path).is_some()
                                 && ui.button("用外部工具比较").clicked()
@@ -1877,31 +2040,7 @@ impl FileRows<'_> {
                             }
                         });
                         if let Some(action) = command {
-                            match action {
-                                FileCommand::ToggleStage => {
-                                    index_operation = if batch {
-                                        selected_index_operation(files, selection)
-                                    } else {
-                                        file.index_operation()
-                                    }
-                                }
-                                FileCommand::Discard if file.can_discard() || batch => {
-                                    let entries = targets().filter(|f| f.can_discard());
-                                    let (untracked, tracked): (Vec<_>, Vec<_>) =
-                                        entries.partition(|f| f.can_move_to_trash());
-                                    if !tracked.is_empty() || !untracked.is_empty() {
-                                        discard_paths = Some((
-                                            tracked.into_iter().map(|f| f.path.clone()).collect(),
-                                            untracked.into_iter().map(|f| f.path.clone()).collect(),
-                                        ));
-                                    }
-                                }
-                                FileCommand::Delete if targets().all(deletable_row) => {
-                                    delete_paths =
-                                        Some(targets().map(|f| f.path.clone()).collect());
-                                }
-                                _ => {}
-                            }
+                            operation = action.operation(&targets());
                         }
                         let mut tooltip = if let Some(old) = &file.old_path {
                             format!("{old}  →  {}", file.path)
@@ -1921,7 +2060,7 @@ impl FileRows<'_> {
             );
         });
         if let Some(area) = select_all {
-            select_file_rows(entries, area, selection);
+            select_file_rows(entries.iter(), area, selection);
             if let Some(anchor) = select_all_anchor {
                 selection.anchor = Some(anchor);
             }
@@ -1935,9 +2074,7 @@ impl FileRows<'_> {
             log_path,
             chosen,
             external,
-            index_operation,
-            delete_paths,
-            discard_paths,
+            operation,
             #[cfg(windows)]
             open,
         }
@@ -1948,24 +2085,53 @@ impl FileRows<'_> {
 mod tests {
     use super::*;
 
+    fn selected_index_operation(files: &[Change], selection: &FileSelection) -> Option<Operation> {
+        batch_index_operation(
+            selection.area?,
+            files
+                .iter()
+                .filter(|file| selection.paths.contains(&file.path)),
+        )
+    }
+
     fn file_rows(
         files: &[Change],
         grouped: bool,
         query: &str,
         collapsed: &[FileGroup],
     ) -> Vec<FileRow> {
-        crate::file_browser::SearchKey {
+        let listing = crate::file_browser::SearchKey {
             query: query.into(),
             folder: String::new(),
             options: Default::default(),
             grouped,
-            collapsed: collapsed.to_vec(),
-            folded_dirs: Default::default(),
         }
         .search(&crate::file_browser::Paths::new(files, &[]), || false)
         .unwrap()
-        .listing
-        .rows
+        .listing;
+        RowVisibility::default()
+            .rows(&listing, 1, &Default::default(), collapsed)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn visible_tree(
+        files: &[Change],
+        grouped: bool,
+        folder: &str,
+        folded: &FoldedDirectories,
+    ) -> Vec<FileRow> {
+        let listing = FileListing {
+            rows: listing_rows(files, grouped, true, folder),
+            files: Arc::new(files.to_vec()),
+            directories: Default::default(),
+        };
+        RowVisibility::default()
+            .rows(&listing, 1, folded, &[])
+            .iter()
+            .cloned()
+            .collect()
     }
 
     fn change(path: &str, area: Area) -> Change {
@@ -2022,6 +2188,53 @@ mod tests {
     }
 
     #[test]
+    fn directory_commands_follow_filtered_group_and_rename_paths() {
+        let files = [
+            Change {
+                code: 'R',
+                old_path: Some("old/name.txt".into()),
+                ..change("src/ui/name.txt", Area::Staged)
+            },
+            change("src/ui/name.txt", Area::Unstaged),
+            change("src/ui/nested/menu.txt", Area::Staged),
+            change("src/ui/hidden.rs", Area::Staged),
+            change("src/ui-extra/name.txt", Area::Staged),
+        ];
+        let key = DirectoryKey {
+            group: Some(FileGroup::Staged),
+            path: "src/ui".into(),
+        };
+        let search = crate::file_browser::SearchKey {
+            query: r"\.txt$".into(),
+            folder: String::new(),
+            grouped: true,
+            options: crate::file_browser::Options {
+                tree: true,
+                regex: true,
+                ..Default::default()
+            },
+        };
+        let listing = search
+            .search(&crate::file_browser::Paths::new(&files, &[]), || false)
+            .unwrap()
+            .listing;
+        let targets: Vec<_> = key.descendants(&listing.files).collect();
+        assert!(targets.iter().all(|file| file.area == Area::Staged));
+        assert!(
+            matches!(FileCommand::ToggleStage.operation(&targets), Some(Operation::Unstage(paths)) if paths == ["old/name.txt", "src/ui/name.txt", "src/ui/nested/menu.txt"])
+        );
+        assert!(FileCommand::Discard.operation(&targets).is_none());
+        let history = change("src/ui/history.txt", Area::Commit);
+        for command in [
+            FileCommand::ToggleStage,
+            FileCommand::Discard,
+            FileCommand::Delete,
+        ] {
+            assert!(command.operation(&[&history]).is_none());
+        }
+    }
+
+    #[test]
     fn file_tree_compacts_single_child_paths_and_indents_by_visible_depth() {
         let chain = "sdk/maxngame/android/java/com/oak/sdk/maxngame";
         let files = [
@@ -2030,7 +2243,7 @@ mod tests {
             change("src/服务端/main.rs", Area::Commit),
             change("src/服务端/tools/bin/check.rs", Area::Commit),
         ];
-        let rows = listing_rows(&files, false, &[], true, "", &Default::default());
+        let rows = visible_tree(&files, false, "", &Default::default());
         assert!(matches!(&rows[..], [
             FileRow::Directory { key, label, depth: 0, .. }, FileRow::File(bridge, 1),
             FileRow::Directory { label: branch, depth: 0, .. },
@@ -2044,10 +2257,8 @@ mod tests {
             group: None,
             path: chain.into(),
         }]));
-        let rows = listing_rows(&files, false, &[], true, "", &folded);
-        assert!(
-            matches!(&rows[0], FileRow::Directory { label, folded: true, .. } if label == chain)
-        );
+        let rows = visible_tree(&files, false, "", &folded);
+        assert!(matches!(&rows[0], FileRow::Directory { label, .. } if label == chain));
         assert!(matches!(&rows[1], FileRow::Directory { label, .. } if label == "src"));
     }
 
@@ -2063,22 +2274,25 @@ mod tests {
             group: Some(FileGroup::Staged),
             path: "文档/库".into(),
         }]));
-        let rows = listing_rows(&files, true, &[], true, "文档", &folded);
+        let rows = visible_tree(&files, true, "文档", &folded);
         assert!(matches!(rows.as_slice(), [
             FileRow::Group { group: FileGroup::Staged, count: 1, .. },
-            FileRow::Directory { folded: true, .. },
+            FileRow::Directory { .. },
             FileRow::Group { group: FileGroup::Unstaged, count: 3, .. },
-            FileRow::Directory { key: parent, folded: false, .. },
-            FileRow::Directory { key: child, folded: false, .. },
+            FileRow::Directory { key: parent, .. },
+            FileRow::Directory { key: child, .. },
             FileRow::File(b, _), FileRow::File(a, _), FileRow::File(z, _),
         ] if parent.path == "文档/库" && child.path == "文档/库/子" && b == &files[2] && a == &files[1] && z == &files[3]));
         let mut selection = FileSelection::default();
-        select_file_rows(&rows, Area::Unstaged, &mut selection);
+        select_file_rows(rows.iter(), Area::Unstaged, &mut selection);
         let Some(Operation::Stage(paths)) = selected_index_operation(&files, &selection) else {
             panic!("expected visible unstaged files");
         };
         assert_eq!(paths, ["文档/z.rs", "文档/库/a.rs", "文档/库/子/b.rs"]);
-        assert!(directory_selection_target(&rows, &selection).is_some_and(|(_, f)| f == &files[2]));
+        assert!(
+            directory_selection_target(rows.iter(), &selection)
+                .is_some_and(|(_, f)| f == &files[2])
+        );
     }
 
     #[test]
@@ -2088,6 +2302,7 @@ mod tests {
                 name: "已暂存",
                 group: FileGroup::Staged,
                 count: 1,
+                end: 2,
             },
             FileRow::File(change("a", Area::Staged), 0),
             FileRow::File(change("z", Area::Unstaged), 0),
@@ -2098,14 +2313,19 @@ mod tests {
             paths: ["a".into(), "z".into()].into(),
             anchor: None,
         };
-        assert_eq!(directory_selection_target(&rows, &selected).unwrap().0, 2);
         assert_eq!(
-            directory_selection_target(&rows, &FileSelection::default())
+            directory_selection_target(rows.iter(), &selected)
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            directory_selection_target(rows.iter(), &FileSelection::default())
                 .unwrap()
                 .0,
             1
         );
-        assert!(directory_selection_target(&rows[..1], &selected).is_none());
+        assert!(directory_selection_target(rows[..1].iter(), &selected).is_none());
     }
 
     #[test]
@@ -2200,12 +2420,12 @@ mod tests {
             paths: BTreeSet::from(["not in the range".into()]),
             anchor: Some("dir/c.txt".into()),
         };
-        select_file_range(&rows, row_for("dir/a.txt"), area, &mut selection);
+        select_file_range(rows.iter(), row_for("dir/a.txt"), area, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["dir/a.txt".into(), "dir/b.txt".into(), "dir/c.txt".into()])
         );
-        select_file_range(&rows, row_for("dir/d.txt"), area, &mut selection);
+        select_file_range(rows.iter(), row_for("dir/d.txt"), area, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["dir/c.txt".into(), "dir/d.txt".into()])
@@ -2213,7 +2433,7 @@ mod tests {
         assert_eq!(selection.anchor.as_deref(), Some("dir/c.txt"));
 
         selection.anchor = Some("hidden.txt".into());
-        select_file_range(&rows, row_for("dir/b.txt"), area, &mut selection);
+        select_file_range(rows.iter(), row_for("dir/b.txt"), area, &mut selection);
         assert_eq!(selection.paths, BTreeSet::from(["dir/b.txt".into()]));
         assert_eq!(selection.anchor.as_deref(), Some("dir/b.txt"));
     }
@@ -2232,7 +2452,7 @@ mod tests {
         ];
         let rows = file_rows(&files, true, "src/", &[]);
         let mut selection = FileSelection::default();
-        select_file_rows(&rows, Area::Unstaged, &mut selection);
+        select_file_rows(rows.iter(), Area::Unstaged, &mut selection);
         let Some(Operation::Stage(paths)) = selected_index_operation(&files, &selection) else {
             panic!("expected one stage operation");
         };
@@ -2265,10 +2485,10 @@ mod tests {
                     .is_some_and(|file| file.path == "src/other.txt")
             })
             .unwrap();
-        select_file_range(&rows, end, Area::Staged, &mut selection);
+        select_file_range(rows.iter(), end, Area::Staged, &mut selection);
         assert_eq!(selection.paths, BTreeSet::from(["src/other.txt".into()]));
         assert_eq!(selection.anchor.as_deref(), Some("src/other.txt"));
-        select_file_rows(&rows, Area::Staged, &mut selection);
+        select_file_rows(rows.iter(), Area::Staged, &mut selection);
         let Some(Operation::Unstage(paths)) = selected_index_operation(&files, &selection) else {
             panic!("expected one unstage operation");
         };
@@ -2286,12 +2506,12 @@ mod tests {
         let rows = file_rows(&files, false, "src/", &[]);
         let mut selection = FileSelection::default();
         selection.select_single(&files[2]);
-        select_file_range(&rows, 0, Area::Commit, &mut selection);
+        select_file_range(rows.iter(), 0, Area::Commit, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["src/a.txt".into(), "src/b.txt".into()])
         );
-        select_file_rows(&rows, Area::Commit, &mut selection);
+        select_file_rows(rows.iter(), Area::Commit, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["src/a.txt".into(), "src/b.txt".into(), "src/c.txt".into()])

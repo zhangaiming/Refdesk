@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct HistoryFiles {
     pub options: Options,
+    visibility: crate::ui_inspector::RowVisibility,
     folded_dirs: crate::ui_inspector::FoldedDirectories,
     query: String,
     folder: String,
@@ -35,8 +36,6 @@ impl HistoryFiles {
             folder: self.folder.clone(),
             options: self.options,
             grouped: false,
-            folded_dirs: self.folded_dirs.clone(),
-            collapsed: vec![],
         }
     }
     pub fn set_folder(&mut self, folder: String) {
@@ -289,11 +288,17 @@ impl Desk {
                             }
                             match &files.result {
                                 Some(Ok(result)) => {
+                                    let visible = files.visibility.rows(
+                                        &result.listing,
+                                        files.request,
+                                        &files.folded_dirs,
+                                        &[],
+                                    );
                                     let mut reveal_row = None;
                                     let mut reveal_file = None;
                                     if std::mem::take(&mut files.reveal) {
                                         if let Some((i, file)) = directory_selection_target(
-                                            &result.listing.rows,
+                                            visible.iter(),
                                             &files.selection,
                                         ) {
                                             reveal_row = Some(i);
@@ -313,6 +318,7 @@ impl Desk {
                                         root: self.active.as_deref(),
                                         settings: &self.settings,
                                         selection: &mut files.selection,
+                                        visible,
                                         folded_dirs: &mut files.folded_dirs,
                                         details: log
                                             .details

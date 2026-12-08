@@ -303,8 +303,6 @@ pub(crate) struct SearchKey {
     pub folder: String,
     pub options: Options,
     pub grouped: bool,
-    pub folded_dirs: crate::ui_inspector::FoldedDirectories,
-    pub collapsed: Vec<crate::ui_inspector::FileGroup>,
 }
 
 pub(crate) struct SearchResult {
@@ -330,6 +328,7 @@ impl SearchKey {
 #[derive(Default)]
 pub(crate) struct Browser {
     pub options: Options,
+    pub visibility: crate::ui_inspector::RowVisibility,
     pub folded_dirs: crate::ui_inspector::FoldedDirectories,
     pub directory_query: String,
     pub directory_regex: bool,
@@ -384,8 +383,6 @@ impl Browser {
             folder: self.folder.clone(),
             options: self.options,
             grouped: false,
-            folded_dirs: self.folded_dirs.clone(),
-            collapsed: Vec::new(),
         };
         let result = Arc::new(key.search(self.paths.as_ref().unwrap(), || false).unwrap());
         self.result = Some(result.clone());
@@ -1263,32 +1260,42 @@ mod tests {
             assert!(desk.file_selection.paths.contains(&selected.path));
             assert_eq!(desk.file.as_ref(), Some(&selected));
             if expected_tree {
+                let request = desk.browser.search_request;
+                let loaded = desk.browser.result.clone().unwrap();
+                let assert_next_frame = |desk: &mut Desk, notes_visible| {
+                    let labels = frame(desk, vec![]);
+                    let shown = |name| {
+                        labels
+                            .iter()
+                            .any(|(label, pos)| label == name && pos.x > 180.0)
+                    };
+                    assert_eq!(shown("notes.txt"), notes_visible);
+                    assert!(shown("ignored.txt"));
+                    assert_eq!(desk.browser.search_request, request);
+                    assert!(Arc::ptr_eq(desk.browser.result.as_ref().unwrap(), &loaded));
+                    assert!(desk.file_selection.paths.contains(&selected.path));
+                    assert_eq!(desk.file.as_ref(), Some(&selected));
+                };
                 let directory = find(&mut desk, "docs", true);
                 assert!(directory.x < name.x);
                 assert_eq!(name.y - directory.y, 20.0);
                 click(&mut desk, directory, PointerButton::Primary);
-                find(&mut desk, "ignored.txt", true);
-                assert!(
-                    !frame(&mut desk, vec![])
-                        .iter()
-                        .any(|(label, _)| label == "notes.txt")
-                );
+                assert_next_frame(&mut desk, false);
                 click(&mut desk, directory, PointerButton::Primary);
-                find(&mut desk, "notes.txt", true);
+                assert_next_frame(&mut desk, true);
                 click(&mut desk, directory, PointerButton::Secondary);
                 let collapse = find(&mut desk, "折叠全部", false);
                 click(&mut desk, collapse, PointerButton::Primary);
-                find(&mut desk, "ignored.txt", true);
-                assert!(
-                    !frame(&mut desk, vec![])
-                        .iter()
-                        .any(|(label, _)| label == "notes.txt")
-                );
+                assert_next_frame(&mut desk, false);
                 click(&mut desk, directory, PointerButton::Secondary);
                 let expand = find(&mut desk, "展开全部", false);
                 click(&mut desk, expand, PointerButton::Primary);
-                find(&mut desk, "notes.txt", true);
-                assert!(desk.file_selection.paths.contains(&selected.path));
+                assert_next_frame(&mut desk, true);
+                let group = find(&mut desk, "未修改", true);
+                click(&mut desk, group, PointerButton::Primary);
+                assert_next_frame(&mut desk, false);
+                click(&mut desk, group, PointerButton::Primary);
+                assert_next_frame(&mut desk, true);
             } else {
                 let directory = find(&mut desk, "docs", true);
                 click(&mut desk, directory, PointerButton::Secondary);
@@ -1344,6 +1351,43 @@ mod tests {
         }
         let main_query = desk.file_query.clone();
         let main_file = desk.file.clone();
+        desk.browser.log.as_mut().unwrap().files.options.tree = true;
+        let start = Instant::now();
+        let (directory, request) = loop {
+            let labels = frame(&mut desk, vec![]);
+            let files = &desk.browser.log.as_ref().unwrap().files;
+            if files.requested.as_ref() == Some(&files.key())
+                && matches!(files.result, Some(Ok(_)))
+                && let Some((_, dir)) = labels.iter().find(|(name, dir)| {
+                    name == "docs"
+                        && dir.x > 450.0
+                        && labels.iter().any(|(name, file)| {
+                            name == "notes.txt"
+                                && file.x > dir.x
+                                && (file.y - dir.y - 20.0).abs() < 1.0
+                        })
+                })
+            {
+                break (*dir, files.request);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "missing history tree: {labels:?}"
+            );
+        };
+        for expanded in [false, true] {
+            click(&mut desk, directory, PointerButton::Primary);
+            let labels = frame(&mut desk, vec![]);
+            assert_eq!(
+                labels.iter().any(|(name, pos)| name == "notes.txt"
+                    && pos.x > directory.x
+                    && (pos.y - directory.y - 20.0).abs() < 1.0),
+                expanded
+            );
+            let log = desk.browser.log.as_ref().unwrap();
+            assert_eq!(log.files.request, request);
+            assert_eq!(log.file.as_ref().unwrap().path, "docs/notes.txt");
+        }
         let history_field = find(&mut desk, "正则表达式…", true);
         click(&mut desk, history_field, PointerButton::Primary);
         frame(&mut desk, vec![Event::Text("gitignore$".into())]);
@@ -1411,6 +1455,107 @@ mod tests {
         let visible = frame(&mut desk, vec![]);
         assert!(visible.iter().any(|(s, _)| s == "notes.txt"));
         assert!(!visible.iter().any(|(s, _)| s == "ignored.txt"));
+        // Exercise directory actions with a different file selected and the subtree folded.
+        std::fs::create_dir_all(root.join("batch/child"))?;
+        std::fs::write(root.join("batch/one.txt"), "first")?;
+        std::fs::write(root.join("batch/child/two.txt"), "second")?;
+        desk.browser.options = Options {
+            tree: true,
+            ..Default::default()
+        };
+        desk.file_query.clear();
+        desk.browser.set_folder(String::new());
+        desk.refresh(&ctx);
+        find(&mut desk, "one.txt", true);
+        let other = find(&mut desk, "example.cs", true);
+        click(&mut desk, other, PointerButton::Primary);
+        let batch_directory = |desk: &mut Desk| {
+            let start = Instant::now();
+            loop {
+                if let Some((_, at)) = frame(desk, vec![])
+                    .into_iter()
+                    .find(|(text, at)| text == "batch" && at.x > 180.0)
+                {
+                    break at;
+                }
+                assert!(start.elapsed() < Duration::from_secs(4));
+            }
+        };
+        let batch = batch_directory(&mut desk);
+        click(&mut desk, batch, PointerButton::Primary);
+        let paths = ["batch/child/two.txt", "batch/one.txt"];
+        for (theme_id, label) in [
+            ("cool-light", "删除目录内文件 (2)…"),
+            ("warm-dark", "丢弃目录内改动 (2)…"),
+        ] {
+            themes
+                .iter()
+                .find(|t| t.id == theme_id)
+                .unwrap()
+                .apply(&ctx);
+            let batch = batch_directory(&mut desk);
+            click(&mut desk, batch, PointerButton::Secondary);
+            let item = find(&mut desk, label, false);
+            click(&mut desk, item, PointerButton::Primary);
+            let Some(crate::app::Dialog::Operation { operation, .. }) = desk.dialog.take() else {
+                panic!("missing confirmation for {label}")
+            };
+            let mut affected = match operation {
+                crate::git::Operation::DeleteFiles(paths) => paths,
+                crate::git::Operation::DiscardFiles { tracked, untracked }
+                    if tracked.is_empty() =>
+                {
+                    untracked
+                }
+                _ => panic!("unexpected confirmation"),
+            };
+            affected.sort();
+            assert_eq!(affected, paths);
+            assert!(desk.file_selection.paths.contains("example.cs"));
+        }
+        for (label, staged) in [
+            ("暂存目录内文件 (2)", true),
+            ("取消暂存目录内文件 (2)", false),
+        ] {
+            let batch = batch_directory(&mut desk);
+            click(&mut desk, batch, PointerButton::Secondary);
+            let item = find(&mut desk, label, false);
+            click(&mut desk, item, PointerButton::Primary);
+            let start = Instant::now();
+            loop {
+                frame(&mut desk, vec![]);
+                let area = if staged {
+                    crate::git::Area::Staged
+                } else {
+                    crate::git::Area::Unstaged
+                };
+                if desk.operations.is_empty()
+                    && desk.browser.result.as_ref().is_some_and(|result| {
+                        paths.iter().all(|p| {
+                            result
+                                .listing
+                                .files
+                                .iter()
+                                .any(|f| f.area == area && f.path == *p)
+                        })
+                    })
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(6), "{label}");
+            }
+            let output = crate::git::fixture_command(root)
+                .args(["diff", "--cached", "--name-only"])
+                .output()?;
+            assert!(output.status.success());
+            let expected = if staged {
+                paths.join("\n")
+            } else {
+                String::new()
+            };
+            assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
+        }
+        desk.browser.options.tree = false;
         let mut large: Vec<_> = (0..100_000)
             .map(|i| entry(&format!("assets/Item{i:06}.cs"), '='))
             .collect();

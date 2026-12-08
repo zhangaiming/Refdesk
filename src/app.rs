@@ -1813,7 +1813,6 @@ impl Desk {
     pub(crate) fn file_search(
         &mut self,
         ctx: &egui::Context,
-        collapsed: Vec<crate::ui_inspector::FileGroup>,
     ) -> Option<Arc<crate::file_browser::SearchResult>> {
         let paths = self.browser.paths.clone()?;
         let grouped = matches!(self.selection, Selection::Worktree)
@@ -1825,8 +1824,6 @@ impl Desk {
             folder: self.browser.folder.clone(),
             options: self.browser.options,
             grouped,
-            folded_dirs: self.browser.folded_dirs.clone(),
-            collapsed: if grouped { collapsed } else { Vec::new() },
         };
         if self.browser.search_key.as_ref() == Some(&key) {
             return self.browser.result.clone();
@@ -2037,7 +2034,7 @@ impl Desk {
         if expanded && self.browser.catalog.is_none() {
             return;
         }
-        let Some(result) = self.file_search(ctx, Vec::new()) else {
+        let Some(result) = self.file_search(ctx) else {
             return;
         };
         self.browser.select_first = false;
