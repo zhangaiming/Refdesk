@@ -1713,6 +1713,7 @@ impl Desk {
                 .is_none_or(|(old, _)| old != &revision)
             {
                 self.browser.catalog = None;
+                self.browser.folded_dirs = Default::default();
             }
             self.browser.source = Some((revision.clone(), generation));
             self.browser.request = 0;
@@ -1816,13 +1817,15 @@ impl Desk {
     ) -> Option<Arc<crate::file_browser::SearchResult>> {
         let paths = self.browser.paths.clone()?;
         let grouped = matches!(self.selection, Selection::Worktree)
-            && self.browser.options.active_sort(&self.file_query)
-                == crate::file_browser::Sort::Grouped;
+            && (self.browser.options.tree
+                || self.browser.options.active_sort(&self.file_query)
+                    == crate::file_browser::Sort::Grouped);
         let key = crate::file_browser::SearchKey {
             query: self.file_query.clone(),
             folder: self.browser.folder.clone(),
             options: self.browser.options,
             grouped,
+            folded_dirs: self.browser.folded_dirs.clone(),
             collapsed: if grouped { collapsed } else { Vec::new() },
         };
         if self.browser.search_key.as_ref() == Some(&key) {

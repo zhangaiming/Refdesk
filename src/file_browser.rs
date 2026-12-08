@@ -29,6 +29,7 @@ pub(crate) struct Options {
     pub fuzzy_sort: Sort,
     pub regex: bool,
     pub recursive: bool,
+    pub tree: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -41,11 +42,31 @@ impl Default for Options {
             fuzzy_sort: Sort::Grouped,
             regex: false,
             recursive: true,
+            tree: false,
         }
     }
 }
 
 impl Options {
+    pub fn display_menu(&mut self, ui: &mut egui::Ui) {
+        let target = if self.tree {
+            "以列表形式展示"
+        } else {
+            "以树状形式展示"
+        };
+        if ui.button(target).clicked() {
+            self.tree = !self.tree;
+            ui.close_menu();
+        }
+    }
+
+    pub fn same_filters_and_sort(self, other: Self) -> bool {
+        self == Self {
+            tree: self.tree,
+            ..other
+        }
+    }
+
     pub fn fuzzy_active(&self, query: &str) -> bool {
         !self.regex && !query.trim().is_empty()
     }
@@ -280,6 +301,7 @@ pub(crate) struct SearchKey {
     pub folder: String,
     pub options: Options,
     pub grouped: bool,
+    pub folded_dirs: crate::ui_inspector::FoldedDirectories,
     pub collapsed: Vec<crate::ui_inspector::FileGroup>,
 }
 
@@ -299,17 +321,14 @@ impl SearchKey {
         }
         Some(SearchResult {
             error: pattern.err(),
-            listing: crate::ui_inspector::FileListing::new(
-                Arc::new(files),
-                self.grouped,
-                &self.collapsed,
-            ),
+            listing: crate::ui_inspector::FileListing::new(Arc::new(files), self),
         })
     }
 }
 #[derive(Default)]
 pub(crate) struct Browser {
     pub options: Options,
+    pub folded_dirs: crate::ui_inspector::FoldedDirectories,
     pub directory_query: String,
     pub directory_regex: bool,
     pub directory_request: u64,
@@ -334,6 +353,7 @@ pub(crate) struct Browser {
 impl Browser {
     pub fn set_folder(&mut self, folder: String) {
         if self.folder != folder {
+            self.folded_dirs = Default::default();
             self.folder = folder;
             self.reveal_directory_selection = true;
         }
@@ -362,6 +382,7 @@ impl Browser {
             folder: self.folder.clone(),
             options: self.options,
             grouped: false,
+            folded_dirs: self.folded_dirs.clone(),
             collapsed: Vec::new(),
         };
         let result = Arc::new(key.search(self.paths.as_ref().unwrap(), || false).unwrap());
@@ -785,7 +806,9 @@ mod tests {
             ))),
             ..Default::default()
         };
-        assert!(serde_json::from_str::<Options>("{}").unwrap().recursive);
+        let old_options: Options = serde_json::from_str("{}").unwrap();
+        assert!(old_options.recursive);
+        assert!(!old_options.tree);
         for (query, regex) in [("", false), ("tt", false), (r"\.txt$", true)] {
             browser.options.regex = regex;
             browser.folder.clear();
@@ -926,6 +949,7 @@ mod tests {
             false,
             Instant::now(),
         );
+        let menu_center = std::cell::Cell::new(Pos2::ZERO);
         let frame = |desk: &mut Desk, events| {
             desk.events(&ctx);
             desk.request_operation_followups(&ctx);
@@ -951,7 +975,12 @@ mod tests {
                                 );
                             }
                         });
-                    egui::CentralPanel::default().show(ctx, |ui| desk.files(ui, ctx));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        menu_center.set(
+                            ui.available_rect_before_wrap().right_top() + egui::vec2(-12.0, 12.0),
+                        );
+                        desk.files(ui, ctx);
+                    });
                     desk.path_log_window(ctx);
                 },
             );
@@ -1197,6 +1226,75 @@ mod tests {
             assert!(rows.iter().any(|(text, _)| text == "ignored.txt"));
             if rows.iter().any(|(text, _)| text == "包含子目录") {
                 click(&mut desk, filter, PointerButton::Primary);
+            }
+        }
+        let name = find(&mut desk, "notes.txt", true);
+        click(&mut desk, name, PointerButton::Primary);
+        let selected = desk.file.clone().unwrap();
+        let themes = crate::theme::Theme::load(repo.path());
+        for (theme, target, expected_tree) in [
+            ("cool-light", "以树状形式展示", true),
+            ("warm-dark", "以列表形式展示", false),
+        ] {
+            themes.iter().find(|t| t.id == theme).unwrap().apply(&ctx);
+            click(&mut desk, menu_center.get(), PointerButton::Primary);
+            let choice = find(&mut desk, target, false);
+            assert!(
+                !frame(&mut desk, vec![])
+                    .iter()
+                    .any(|(label, _)| label == "隐藏此窗格")
+            );
+            assert_eq!(
+                frame(&mut desk, vec![])
+                    .iter()
+                    .filter(|(label, _)| label.ends_with("形式展示"))
+                    .count(),
+                1
+            );
+            click(&mut desk, choice, PointerButton::Primary);
+            let name = find(&mut desk, "notes.txt", true);
+            assert_eq!(
+                crate::settings::Settings::load()?.file_view.tree,
+                expected_tree
+            );
+            assert!(desk.file_selection.paths.contains(&selected.path));
+            assert_eq!(desk.file.as_ref(), Some(&selected));
+            if expected_tree {
+                let directory = find(&mut desk, "docs", true);
+                assert!(directory.x < name.x && directory.y < name.y);
+                click(&mut desk, directory, PointerButton::Primary);
+                find(&mut desk, "ignored.txt", true);
+                assert!(
+                    !frame(&mut desk, vec![])
+                        .iter()
+                        .any(|(label, _)| label == "notes.txt")
+                );
+                click(&mut desk, directory, PointerButton::Primary);
+                find(&mut desk, "notes.txt", true);
+                click(&mut desk, directory, PointerButton::Secondary);
+                let collapse = find(&mut desk, "折叠全部", false);
+                click(&mut desk, collapse, PointerButton::Primary);
+                find(&mut desk, "ignored.txt", true);
+                assert!(
+                    !frame(&mut desk, vec![])
+                        .iter()
+                        .any(|(label, _)| label == "notes.txt")
+                );
+                click(&mut desk, directory, PointerButton::Secondary);
+                let expand = find(&mut desk, "展开全部", false);
+                click(&mut desk, expand, PointerButton::Primary);
+                find(&mut desk, "notes.txt", true);
+                assert!(desk.file_selection.paths.contains(&selected.path));
+            } else {
+                let directory = find(&mut desk, "docs", true);
+                click(&mut desk, directory, PointerButton::Secondary);
+                find(&mut desk, "查看历史", false);
+                assert!(
+                    !frame(&mut desk, vec![])
+                        .iter()
+                        .any(|(label, _)| matches!(label.as_str(), "折叠全部" | "展开全部"))
+                );
+                click(&mut desk, name, PointerButton::Primary);
             }
         }
         let name = find(&mut desk, "notes.txt", true);

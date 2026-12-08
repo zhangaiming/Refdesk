@@ -13,6 +13,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct HistoryFiles {
     pub options: Options,
+    folded_dirs: crate::ui_inspector::FoldedDirectories,
     query: String,
     folder: String,
     pub selection: crate::app::FileSelection,
@@ -34,11 +35,13 @@ impl HistoryFiles {
             folder: self.folder.clone(),
             options: self.options,
             grouped: false,
+            folded_dirs: self.folded_dirs.clone(),
             collapsed: vec![],
         }
     }
     pub fn set_folder(&mut self, folder: String) {
         if folder != self.folder {
+            self.folded_dirs = Default::default();
             self.folder = folder;
             self.reveal = true;
         }
@@ -270,7 +273,10 @@ impl Desk {
                             }
                             let changed =
                                 file_search_input(ui, &mut files.query, files.options.regex);
-                            if changed || before != files.options {
+                            if changed {
+                                files.folded_dirs = Default::default();
+                            }
+                            if changed || !files.options.same_filters_and_sort(before) {
                                 files.reset_scroll = true;
                                 if before.recursive != files.options.recursive {
                                     files.reveal = true;
@@ -307,6 +313,7 @@ impl Desk {
                                         root: self.active.as_deref(),
                                         settings: &self.settings,
                                         selection: &mut files.selection,
+                                        folded_dirs: &mut files.folded_dirs,
                                         details: log
                                             .details
                                             .as_ref()

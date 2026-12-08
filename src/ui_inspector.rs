@@ -8,7 +8,8 @@ use crate::ui::{
     heading, paint_baseline, save_icon_button,
 };
 use eframe::egui::{self, Align, FontId, Layout, Rect, RichText, Sense, UiBuilder, Vec2};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const FILE_NAME_INSET: f32 = 24.0;
 const FILE_RIGHT_INSET: f32 = 7.0;
@@ -88,7 +89,7 @@ fn paint_copy_sha_toast(ctx: &egui::Context, toast_id: egui::Id) {
     ctx.request_repaint();
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum FileGroup {
     Conflict,
     Ignored,
@@ -113,13 +114,27 @@ impl FileGroup {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectoryKey {
+    pub group: Option<FileGroup>,
+    path: String,
+}
+
+pub(crate) type FoldedDirectories = Arc<BTreeSet<DirectoryKey>>;
+
 pub(crate) enum FileRow {
+    Directory {
+        key: DirectoryKey,
+        label: String,
+        depth: usize,
+        folded: bool,
+    },
     Group {
         name: &'static str,
         group: FileGroup,
         count: usize,
     },
-    File(Change),
+    File(Change, usize),
 }
 
 pub(crate) fn directory_selection_target<'a>(
@@ -127,8 +142,8 @@ pub(crate) fn directory_selection_target<'a>(
     selection: &FileSelection,
 ) -> Option<(usize, &'a Change)> {
     let mut files = rows.iter().enumerate().filter_map(|(i, row)| match row {
-        FileRow::Group { .. } => None,
-        FileRow::File(file) => Some((i, file)),
+        FileRow::Group { .. } | FileRow::Directory { .. } => None,
+        FileRow::File(file, _) => Some((i, file)),
     });
     let first = files.clone().next();
     files
@@ -139,7 +154,7 @@ pub(crate) fn directory_selection_target<'a>(
 impl FileRow {
     fn range_file(&self, area: Area) -> Option<&Change> {
         match self {
-            Self::File(file)
+            Self::File(file, _)
                 if file.area == area
                     && file.code != 'U'
                     && (area == Area::Commit || !file.browse_only()) =>
@@ -151,46 +166,160 @@ impl FileRow {
     }
 }
 
-pub(crate) fn file_filter(query: &str) -> impl Fn(&&Change) -> bool + use<> {
-    let needle = query.trim().replace('\\', "/").to_lowercase();
-    move |file| needle.is_empty() || file.path.to_lowercase().contains(&needle)
+#[derive(Default)]
+struct FileTree<'a> {
+    directories: BTreeMap<&'a str, FileTree<'a>>,
+    files: Vec<&'a Change>,
 }
 
-fn file_rows(
+fn relative_file_path<'a>(path: &'a str, scope: &str) -> &'a str {
+    let path = path.trim_end_matches('/');
+    path.strip_prefix(scope)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .unwrap_or(path)
+}
+
+impl<'a> FileTree<'a> {
+    fn insert(&mut self, file: &'a Change, folder: &str) {
+        let mut node = self;
+        let path = relative_file_path(&file.path, folder);
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            for part in parent.split('/') {
+                node = node.directories.entry(part).or_default();
+            }
+        }
+        node.files.push(file);
+    }
+
+    fn append(
+        self,
+        rows: &mut Vec<FileRow>,
+        parent: &str,
+        depth: usize,
+        group: Option<FileGroup>,
+        folded_dirs: &FoldedDirectories,
+    ) {
+        for (name, mut directory) in self.directories {
+            let mut label = name.to_owned();
+            while directory.files.is_empty()
+                && directory.directories.len() == 1
+                && let Some((next, child)) = directory.directories.pop_first()
+            {
+                label.push('/');
+                label.push_str(next);
+                directory = child;
+            }
+            let path = if parent.is_empty() {
+                label.clone()
+            } else {
+                format!("{parent}/{label}")
+            };
+            let key = DirectoryKey { group, path };
+            let folded = folded_dirs.contains(&key);
+            // Children follow their directory in the virtualized row list.
+            rows.push(FileRow::Directory {
+                key: key.clone(),
+                label,
+                depth,
+                folded,
+            });
+            if !folded {
+                directory.append(rows, &key.path, depth + 1, group, folded_dirs);
+            }
+        }
+        rows.extend(
+            self.files
+                .into_iter()
+                .cloned()
+                .map(|file| FileRow::File(file, depth)),
+        );
+    }
+}
+
+impl DirectoryKey {
+    fn fold_subtree(&self, files: &[Change], folded: &mut FoldedDirectories) {
+        let dirs = Arc::make_mut(folded);
+        dirs.insert(self.clone());
+        let prefix = format!("{}/", self.path);
+        for file in files {
+            if !file.path.starts_with(&prefix)
+                || self.group.is_some_and(|group| FileGroup::of(file) != group)
+            {
+                continue;
+            }
+            let mut path = file.path.trim_end_matches('/');
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.len() <= self.path.len() {
+                    break;
+                }
+                dirs.insert(DirectoryKey {
+                    group: self.group,
+                    path: parent.to_owned(),
+                });
+                path = parent;
+            }
+        }
+    }
+
+    fn expand_subtree(&self, folded: &mut FoldedDirectories) {
+        let prefix = format!("{}/", self.path);
+        Arc::make_mut(folded).retain(|dir| {
+            dir.group != self.group || (dir.path != self.path && !dir.path.starts_with(&prefix))
+        });
+    }
+}
+
+fn listing_rows(
     files: &[Change],
-    worktree: bool,
-    query: &str,
+    grouped: bool,
     collapsed_groups: &[FileGroup],
+    tree: bool,
+    folder: &str,
+    folded_dirs: &FoldedDirectories,
 ) -> Vec<FileRow> {
-    let matches = file_filter(query);
     let mut rows = Vec::with_capacity(files.len() + 2);
-    if worktree {
-        for (name, group) in [
+    let mut append = |section: Option<(&'static str, FileGroup)>| {
+        let selected = files
+            .iter()
+            .filter(|file| section.is_none_or(|(_, group)| FileGroup::of(file) == group));
+        if let Some((name, group)) = section {
+            let count = selected.clone().count();
+            if count == 0 {
+                return;
+            }
+            rows.push(FileRow::Group { name, group, count });
+            if collapsed_groups.contains(&group) {
+                return;
+            }
+        }
+        if tree {
+            let mut root = FileTree::default();
+            for file in selected {
+                root.insert(file, folder);
+            }
+            root.append(
+                &mut rows,
+                folder,
+                0,
+                section.map(|(_, group)| group),
+                folded_dirs,
+            );
+        } else {
+            rows.extend(selected.cloned().map(|file| FileRow::File(file, 0)));
+        }
+    };
+    if grouped {
+        for section in [
             ("冲突", FileGroup::Conflict),
             ("已暂存", FileGroup::Staged),
             ("未暂存", FileGroup::Unstaged),
             ("未修改", FileGroup::Unchanged),
             ("已忽略", FileGroup::Ignored),
         ] {
-            let group_start = rows.len();
-            rows.extend(
-                files
-                    .iter()
-                    .filter(|file| FileGroup::of(file) == group)
-                    .filter(&matches)
-                    .cloned()
-                    .map(FileRow::File),
-            );
-            let count = rows.len() - group_start;
-            if count > 0 {
-                if collapsed_groups.contains(&group) {
-                    rows.truncate(group_start);
-                }
-                rows.insert(group_start, FileRow::Group { name, group, count });
-            }
+            append(Some(section));
         }
     } else {
-        rows.extend(files.iter().filter(matches).cloned().map(FileRow::File));
+        append(None);
     }
     rows
 }
@@ -201,16 +330,21 @@ pub(crate) struct FileListing {
     directories: HashMap<String, Vec<usize>>,
 }
 impl FileListing {
-    pub fn new(
-        files: std::sync::Arc<Vec<Change>>,
-        worktree: bool,
-        collapsed: &[FileGroup],
-    ) -> Self {
-        let rows = file_rows(&files, worktree, "", collapsed);
+    pub fn new(files: std::sync::Arc<Vec<Change>>, key: &crate::file_browser::SearchKey) -> Self {
+        let rows = listing_rows(
+            &files,
+            key.grouped,
+            &key.collapsed,
+            key.options.tree,
+            &key.folder,
+            &key.folded_dirs,
+        );
         let mut directories = HashMap::<String, Vec<usize>>::new();
-        for (i, file) in files.iter().enumerate() {
-            let (name, _) = file_name_and_directory(&file.path);
-            directories.entry(name.to_owned()).or_default().push(i);
+        if !key.options.tree {
+            for (i, file) in files.iter().enumerate() {
+                let (name, _) = file_name_and_directory(&file.path);
+                directories.entry(name.to_owned()).or_default().push(i);
+            }
         }
         Self {
             files,
@@ -313,7 +447,12 @@ fn index_batch_label(area: Area, count: usize) -> String {
     }
 }
 
+fn tree_indent(depth: usize, rect: Rect) -> f32 {
+    (depth as f32 * 14.0).min((rect.width() - 90.0).max(0.0))
+}
+
 fn file_name_and_directory(path: &str) -> (&str, &str) {
+    let path = path.trim_end_matches('/');
     path.rsplit_once('/')
         .map_or((path, ""), |(directory, name)| (name, directory))
 }
@@ -726,7 +865,12 @@ impl Desk {
         let collapsed_groups_id = ui
             .id()
             .with(("collapsed-file-groups", !self.file_query.trim().is_empty()));
+        if query_changed {
+            self.browser.folded_dirs = Default::default();
+        }
         if reveal_conflict {
+            Arc::make_mut(&mut self.browser.folded_dirs)
+                .retain(|dir| dir.group != Some(FileGroup::Conflict));
             ctx.data_mut(|data| {
                 data.get_temp_mut_or_default::<Vec<FileGroup>>(collapsed_groups_id)
                     .retain(|group| *group != FileGroup::Conflict);
@@ -737,7 +881,9 @@ impl Desk {
             .unwrap_or_default();
         let recursion_changed = self.browser.options.recursive != options_before.recursive;
         self.browser.reveal_directory_selection |= recursion_changed;
-        if query_changed || (!recursion_changed && self.browser.options != options_before) {
+        if query_changed
+            || (!recursion_changed && !self.browser.options.same_filters_and_sort(options_before))
+        {
             self.file_selection.clear();
         }
         self.reset_file_scroll |= query_changed || reveal_conflict;
@@ -778,6 +924,7 @@ impl Desk {
             root: self.active.as_deref(),
             settings: &self.settings,
             selection: &mut self.file_selection,
+            folded_dirs: &mut self.browser.folded_dirs,
             details: self.details.as_ref(),
             head: state
                 .and_then(|r| r.status.as_ref())
@@ -937,7 +1084,8 @@ pub(crate) fn file_toolbar(
     main: bool,
 ) -> bool {
     let mut edit_exceptions = false;
-    ui.horizontal_wrapped(|ui| {
+    crate::ui::view_menu(ui, |ui| options.display_menu(ui));
+    crate::ui::file_view_header(ui, |ui| {
         if main {
             heading(ui, crate::layout::Pane::Files, "文件", None);
         } else {
@@ -1047,6 +1195,7 @@ pub(crate) struct FileRows<'a> {
     pub root: Option<&'a std::path::Path>,
     pub settings: &'a crate::settings::Settings,
     pub selection: &'a mut FileSelection,
+    pub folded_dirs: &'a mut FoldedDirectories,
     pub details: Option<&'a crate::git::Details>,
     pub head: Option<&'a str>,
     pub options: crate::file_browser::Options,
@@ -1116,6 +1265,7 @@ impl FileRows<'_> {
             root,
             settings,
             selection,
+            folded_dirs,
             details,
             head,
             options,
@@ -1181,7 +1331,14 @@ impl FileRows<'_> {
                 format!("无效的正则表达式：{error}"),
             );
         } else if entries.is_empty() {
-            if !query.is_empty() || !folder.is_empty() || options != Default::default() {
+            if !query.is_empty()
+                || !folder.is_empty()
+                || options
+                    != (crate::file_browser::Options {
+                        tree: options.tree,
+                        ..Default::default()
+                    })
+            {
                 ui.label(
                     RichText::new("未找到匹配的文件")
                         .color(colors.muted)
@@ -1219,7 +1376,7 @@ impl FileRows<'_> {
                         let painter = ui.painter();
                         let right = rect.right() - FILE_RIGHT_INSET;
                         let baseline = rect.center().y + baseline_offset;
-                        let file = match &entries[index] {
+                        let (file, depth) = match &entries[index] {
                             FileRow::Group { name, group, count } => {
                                 let response = ui
                                     .interact(rect, collapsed_groups_id.with(name), Sense::click())
@@ -1296,7 +1453,71 @@ impl FileRows<'_> {
                                 );
                                 continue;
                             }
-                            FileRow::File(file) => file,
+                            FileRow::Directory {
+                                key,
+                                label,
+                                depth,
+                                folded,
+                            } => {
+                                let response = ui.interact(
+                                    rect,
+                                    ui.id().with(("file-dir", root, key.group, &key.path)),
+                                    Sense::click(),
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::CollapsingHeader,
+                                        ui.is_enabled(),
+                                        label.as_str(),
+                                    )
+                                });
+                                if response.clicked() {
+                                    let dirs = Arc::make_mut(folded_dirs);
+                                    if *folded {
+                                        dirs.remove(key);
+                                    } else {
+                                        dirs.insert(key.clone());
+                                    }
+                                    ctx.request_repaint();
+                                }
+                                if response.hovered() || response.has_focus() {
+                                    painter.rect_filled(rect, 4.0, colors.hover);
+                                }
+                                let inset = tree_indent(*depth, rect);
+                                let center =
+                                    egui::pos2(rect.left() + inset + 10.0, rect.center().y);
+                                let mut icon = response.clone();
+                                icon.rect = Rect::from_center_size(center, Vec2::splat(12.0));
+                                egui::collapsing_header::paint_default_icon(
+                                    ui,
+                                    if *folded { 0.0 } else { 1.0 },
+                                    &icon,
+                                );
+                                let painter = ui.painter();
+                                let x = rect.left() + inset + FILE_NAME_INSET;
+                                let label = fit_line(
+                                    painter,
+                                    label.clone(),
+                                    name_font.clone(),
+                                    colors.text,
+                                    (right - x).max(0.0),
+                                );
+                                paint_baseline(painter, x, baseline, label, colors.text);
+                                response.on_hover_text(&key.path).context_menu(|ui| {
+                                    directory_menu.show(ui, &key.path);
+                                    ui.separator();
+                                    if ui.button("折叠全部").clicked() {
+                                        key.fold_subtree(files, folded_dirs);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("展开全部").clicked() {
+                                        key.expand_subtree(folded_dirs);
+                                        ui.close_menu();
+                                    }
+                                });
+                                continue;
+                            }
+                            FileRow::File(file, depth) => (file, *depth),
                         };
                         let row_id = ui.id().with((root, &file.path, file.area));
                         let response = ui.interact(rect, row_id, Sense::click());
@@ -1350,7 +1571,8 @@ impl FileRows<'_> {
                         };
                         let code =
                             painter.layout_no_wrap(file.code.to_string(), code_font.clone(), color);
-                        paint_baseline(painter, rect.left() + 6.0, baseline, code, color);
+                        let inset = tree_indent(depth, rect);
+                        paint_baseline(painter, rect.left() + inset + 6.0, baseline, code, color);
                         let (short, directory) = file_name_and_directory(&file.path);
                         let label = if file.is_gitlink() {
                             format!("{short} · Gitlink")
@@ -1358,6 +1580,7 @@ impl FileRows<'_> {
                             short.to_owned()
                         };
                         let label = if worktree
+                            && !options.tree
                             && options.active_sort(query) != crate::file_browser::Sort::Grouped
                             && area == Area::Staged
                         {
@@ -1365,9 +1588,9 @@ impl FileRows<'_> {
                         } else {
                             label
                         };
-                        let name_x = rect.left() + FILE_NAME_INSET;
+                        let name_x = rect.left() + inset + FILE_NAME_INSET;
                         let mut name_width = (right - name_x).max(0.0);
-                        if !directory.is_empty() {
+                        if !options.tree && !directory.is_empty() {
                             let text_width = (name_width - FILE_COLUMN_GAP).max(0.0);
                             let natural_name_width = painter
                                 .layout_no_wrap(label.clone(), name_font.clone(), colors.text)
@@ -1706,6 +1929,26 @@ impl FileRows<'_> {
 mod tests {
     use super::*;
 
+    fn file_rows(
+        files: &[Change],
+        grouped: bool,
+        query: &str,
+        collapsed: &[FileGroup],
+    ) -> Vec<FileRow> {
+        crate::file_browser::SearchKey {
+            query: query.into(),
+            folder: String::new(),
+            options: Default::default(),
+            grouped,
+            collapsed: collapsed.to_vec(),
+            folded_dirs: Default::default(),
+        }
+        .search(&crate::file_browser::Paths::new(files, &[]), || false)
+        .unwrap()
+        .listing
+        .rows
+    }
+
     fn change(path: &str, area: Area) -> Change {
         Change {
             path: path.to_owned(),
@@ -1718,6 +1961,108 @@ mod tests {
     }
 
     #[test]
+    fn recursive_folding_changes_only_the_clicked_directory_in_its_group() {
+        let staged = Some(FileGroup::Staged);
+        let key = |group, path: &str| DirectoryKey {
+            group,
+            path: path.into(),
+        };
+        let target = key(staged, "scope/sdk");
+        let files = [
+            change("scope/sdk/android/ui/main.rs", Area::Staged),
+            change("scope/sdk/info.txt", Area::Staged),
+            change("scope/sdk-extra/lib.rs", Area::Staged),
+            change("scope/sdk/ios/main.rs", Area::Unstaged),
+        ];
+        let outside = BTreeSet::from([
+            key(staged, "scope/sdk-extra"),
+            key(Some(FileGroup::Unstaged), "scope/sdk"),
+        ]);
+        let mut folded = Arc::new(outside.clone());
+        // A manually folded child can still have expanded ancestors and descendants.
+        Arc::make_mut(&mut folded).insert(key(staged, "scope/sdk/android/ui"));
+        target.fold_subtree(&files, &mut folded);
+        let mut expected = outside.clone();
+        expected.extend([
+            target.clone(),
+            key(staged, "scope/sdk/android"),
+            key(staged, "scope/sdk/android/ui"),
+        ]);
+        assert_eq!(*folded, expected);
+        target.expand_subtree(&mut folded);
+        assert_eq!(*folded, outside);
+
+        let history = key(None, "scope/sdk/android/ui");
+        history.fold_subtree(
+            &[change("scope/sdk/android/ui/main.rs", Area::Commit)],
+            &mut folded,
+        );
+        assert!(folded.contains(&history));
+        history.expand_subtree(&mut folded);
+        assert_eq!(*folded, outside);
+    }
+
+    #[test]
+    fn file_tree_compacts_single_child_paths_and_indents_by_visible_depth() {
+        let chain = "sdk/maxngame/android/java/com/oak/sdk/maxngame";
+        let files = [
+            change(&format!("{chain}/MaxnGameBridge.java"), Area::Commit),
+            change("src/客户端/ui/button.rs", Area::Commit),
+            change("src/服务端/main.rs", Area::Commit),
+            change("src/服务端/tools/bin/check.rs", Area::Commit),
+        ];
+        let rows = listing_rows(&files, false, &[], true, "", &Default::default());
+        assert!(matches!(&rows[..], [
+            FileRow::Directory { key, label, depth: 0, .. }, FileRow::File(bridge, 1),
+            FileRow::Directory { label: branch, depth: 0, .. },
+            FileRow::Directory { label: client, depth: 1, .. }, FileRow::File(_, 2),
+            FileRow::Directory { label: server, depth: 1, .. },
+            FileRow::Directory { label: tools, depth: 2, .. }, FileRow::File(_, 3), FileRow::File(_, 2)
+        ] if key.path == chain && label == chain && bridge == &files[0] && branch == "src"
+            && client == "客户端/ui" && server == "服务端" && tools == "tools/bin"));
+
+        let folded = Arc::new(BTreeSet::from([DirectoryKey {
+            group: None,
+            path: chain.into(),
+        }]));
+        let rows = listing_rows(&files, false, &[], true, "", &folded);
+        assert!(
+            matches!(&rows[0], FileRow::Directory { label, folded: true, .. } if label == chain)
+        );
+        assert!(matches!(&rows[1], FileRow::Directory { label, .. } if label == "src"));
+    }
+
+    #[test]
+    fn trees_keep_scoped_directories_and_selection_independent_per_group() {
+        let files = [
+            change("文档/库/a.rs", Area::Staged),
+            change("文档/库/a.rs", Area::Unstaged),
+            change("文档/库/子/b.rs", Area::Unstaged),
+            change("文档/z.rs", Area::Unstaged),
+        ];
+        let folded = Arc::new(BTreeSet::from([DirectoryKey {
+            group: Some(FileGroup::Staged),
+            path: "文档/库".into(),
+        }]));
+        let rows = listing_rows(&files, true, &[], true, "文档", &folded);
+        assert!(matches!(rows.as_slice(), [
+            FileRow::Group { group: FileGroup::Staged, count: 1, .. },
+            FileRow::Directory { folded: true, .. },
+            FileRow::Group { group: FileGroup::Unstaged, count: 3, .. },
+            FileRow::Directory { key: parent, folded: false, .. },
+            FileRow::Directory { key: child, folded: false, .. },
+            FileRow::File(b, _), FileRow::File(a, _), FileRow::File(z, _),
+        ] if parent.path == "文档/库" && child.path == "文档/库/子" && b == &files[2] && a == &files[1] && z == &files[3]));
+        let mut selection = FileSelection::default();
+        select_file_rows(&rows, Area::Unstaged, &mut selection);
+        let Some(Operation::Stage(paths)) = selected_index_operation(&files, &selection) else {
+            panic!("expected visible unstaged files");
+        };
+        assert_eq!(paths, ["文档/z.rs", "文档/库/a.rs", "文档/库/子/b.rs"]);
+        assert!(directory_selection_target(&rows, &selection).is_some_and(|(_, f)| f == &files[2]));
+    }
+
+    #[test]
     fn directory_jump_uses_display_order_and_skips_group_headers() {
         let rows = [
             FileRow::Group {
@@ -1725,9 +2070,9 @@ mod tests {
                 group: FileGroup::Staged,
                 count: 1,
             },
-            FileRow::File(change("a", Area::Staged)),
-            FileRow::File(change("z", Area::Unstaged)),
-            FileRow::File(change("a", Area::Unstaged)),
+            FileRow::File(change("a", Area::Staged), 0),
+            FileRow::File(change("z", Area::Unstaged), 0),
+            FileRow::File(change("a", Area::Unstaged), 0),
         ];
         let selected = FileSelection {
             area: Some(Area::Unstaged),
@@ -1942,7 +2287,7 @@ mod tests {
             change("other/Sample Notes.md", Area::Commit),
         ];
         let rows = file_rows(&files, false, " 文档\\sAMPLE n ", &[]);
-        let [FileRow::File(file)] = rows.as_slice() else {
+        let [FileRow::File(file, _)] = rows.as_slice() else {
             panic!("expected one matching file");
         };
         assert_eq!(file, &files[0]);
@@ -1965,13 +2310,13 @@ mod tests {
                 count: 1,
                 ..
             },
-            FileRow::File(staged),
+            FileRow::File(staged, _),
             FileRow::Group {
                 group: FileGroup::Unstaged,
                 count: 1,
                 ..
             },
-            FileRow::File(unstaged),
+            FileRow::File(unstaged, _),
         ] = rows.as_slice()
         else {
             panic!("expected one matching file in each group");
@@ -1982,7 +2327,7 @@ mod tests {
         let readme = file_rows(&files, true, "readme", &[]);
         assert!(matches!(
             readme.as_slice(),
-            [FileRow::Group { group: FileGroup::Unstaged, count: 1, .. }, FileRow::File(file)] if file.path == "README.md"
+            [FileRow::Group { group: FileGroup::Unstaged, count: 1, .. }, FileRow::File(file, _)] if file.path == "README.md"
         ));
     }
 
@@ -1999,7 +2344,7 @@ mod tests {
             [
                 FileRow::Group { group: FileGroup::Staged, count: 1, .. },
                 FileRow::Group { group: FileGroup::Unstaged, count: 1, .. },
-                FileRow::File(file),
+                FileRow::File(file, _),
             ] if file.path == "src/lib.rs"
         ));
     }

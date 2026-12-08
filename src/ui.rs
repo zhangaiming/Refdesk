@@ -525,6 +525,69 @@ fn panel(fill: Color32, horizontal: i8, vertical: i8) -> Frame {
         .inner_margin(Margin::symmetric(horizontal, vertical))
 }
 
+const VIEW_MENU_SIZE: f32 = 24.0;
+const VIEW_MENU_INSET: f32 = 2.0;
+
+// Only the title row gives up space to the corner button. The body keeps the full pane width.
+pub(crate) fn file_view_header(ui: &mut egui::Ui, controls: impl FnOnce(&mut egui::Ui)) {
+    let mut bounds = ui.available_rect_before_wrap();
+    bounds.max.x = (bounds.right().min(ui.clip_rect().right())
+        - VIEW_MENU_SIZE
+        - VIEW_MENU_INSET
+        - ui.spacing().item_spacing.x)
+        .max(bounds.left());
+    let mut header = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("view-header")
+            .max_rect(bounds),
+    );
+    header.set_clip_rect(ui.clip_rect().intersect(bounds));
+    header.horizontal_wrapped(controls);
+    let mut rect = header.min_rect();
+    rect.max.y = rect
+        .bottom()
+        .max(rect.top() + VIEW_MENU_SIZE + VIEW_MENU_INSET);
+    ui.advance_cursor_after_rect(rect);
+}
+
+pub(crate) fn view_menu(ui: &egui::Ui, items: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    let bounds = ui
+        .available_rect_before_wrap()
+        .intersect(ui.clip_rect())
+        .shrink(VIEW_MENU_INSET);
+    let side = VIEW_MENU_SIZE
+        .min(bounds.width())
+        .min(bounds.height())
+        .max(0.0);
+    let rect = Rect::from_min_size(bounds.right_top() - Vec2::new(side, 0.0), Vec2::splat(side));
+    let response = ui.interact(rect, ui.id().with("view-menu"), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "显示选项")
+    });
+    let visuals = ui.style().interact(&response);
+    let stroke = if response.has_focus() {
+        ui.visuals().selection.stroke
+    } else {
+        visuals.bg_stroke
+    };
+    ui.painter().rect(
+        rect,
+        visuals.corner_radius,
+        visuals.weak_bg_fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon_size = Vec2::splat(16.0_f32.min(side));
+    egui::Image::new(egui::include_image!("../assets/icons/view-menu.svg"))
+        .tint(theme::palette(ui.ctx()).text)
+        .paint_at(ui, Rect::from_center_size(rect.center(), icon_size));
+    let id = response.id.with("popup");
+    let mut menu = egui::menu::BarState::load(ui.ctx(), id);
+    menu.bar_menu(&response, items);
+    menu.store(ui.ctx(), id);
+    response.on_hover_text("显示选项")
+}
+
 pub(crate) fn heading(
     ui: &mut egui::Ui,
     pane: crate::layout::Pane,
@@ -990,7 +1053,11 @@ impl Desk {
                 Some(repositories.len()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("···", |ui| {
+                let add = small_button(ui, "＋").on_hover_text("添加 Git 仓库；右键查看仓库选项");
+                if add.clicked() {
+                    self.choose_repository(ctx);
+                }
+                add.context_menu(|ui| {
                     if ui
                         .add(Checkbox::new(
                             &mut self.settings.prefetch_history,
@@ -1009,12 +1076,6 @@ impl Desk {
                         ui.close_menu();
                     }
                 });
-                if small_button(ui, "＋")
-                    .on_hover_text("添加 Git 仓库")
-                    .clicked()
-                {
-                    self.choose_repository(ctx);
-                }
             });
         });
         let splitter_id = ui.id().with("repository-splitter");
@@ -1184,6 +1245,22 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_menu_has_a_square_hit_target_inside_the_visible_pane() {
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                let mut clip = ui.clip_rect();
+                clip.max.x = ui.min_rect().left() + 150.0;
+                ui.set_clip_rect(clip);
+                ui.spacing_mut().button_padding = Vec2::new(12.0, 4.0);
+                let response = view_menu(ui, |_| {});
+                assert_eq!(response.rect.size(), Vec2::splat(24.0));
+                assert_eq!(response.rect, response.interact_rect);
+                assert!(clip.contains_rect(response.rect.expand(VIEW_MENU_INSET)));
+            });
+        });
+    }
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
 
