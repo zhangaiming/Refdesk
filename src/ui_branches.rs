@@ -2,7 +2,7 @@ use crate::app::{Desk, Dialog};
 use crate::git::{HistoryScope, Operation, Reference, TrackingState};
 use crate::theme::{self, Palette};
 use crate::ui::{
-    Checkbox, DETAIL_SIZE, centered_baseline, compact_button, filter_field, fit_line, heading,
+    Checkbox, DETAIL_SIZE, centered_baseline, filter_field, fit_line, header_add_button, heading,
     paint_baseline, small_button,
 };
 use eframe::egui::{
@@ -474,7 +474,7 @@ impl Desk {
             heading(ui, crate::layout::Pane::Branches, "分支", count);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 new = ui
-                    .add_enabled(count.is_some() && can_switch, compact_button("＋"))
+                    .add_enabled(count.is_some() && can_switch, header_add_button)
                     .on_hover_text("新建并切换分支")
                     .clicked();
                 if small_button(ui, "全部")
