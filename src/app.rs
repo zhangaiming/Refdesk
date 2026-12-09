@@ -8,7 +8,7 @@ use crate::history::{HistoryCache, HistoryView, SearchDirection, SearchPage};
 use crate::logging::{self, Presentation, ReadLog};
 use crate::settings::{self, Settings, Tool};
 use crate::tasks::{ReadKind, Scheduler};
-use crate::theme::{self, Theme};
+use crate::theme::{self, Theme, ThemeAction, ThemeSelection};
 use crate::timing::{FrameCapture, Timings};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -471,7 +471,9 @@ pub(crate) struct Desk {
     pub(crate) arranging_layout: bool,
     pub(crate) hidden_output_layout: Option<crate::layout::Node>,
     pub themes: Vec<Theme>,
-    pub active_theme: usize,
+    pub(crate) theme_selection: ThemeSelection,
+    active_theme: usize,
+    system_theme: Option<egui::Theme>,
     pub active: Option<PathBuf>,
     pub repos: HashMap<PathBuf, Repository>,
     restore_active: Option<PathBuf>,
@@ -606,10 +608,9 @@ impl Desk {
         }
         let status_is_error = warning.is_some();
         let themes = Theme::load(&themes_path);
-        let active_theme = themes
-            .iter()
-            .position(|theme| theme.id.eq_ignore_ascii_case(&settings.theme))
-            .unwrap_or_default();
+        let theme_selection = ThemeSelection::resolve(&themes, &settings);
+        let system_theme = ctx.system_theme();
+        let active_theme = theme_selection.active(system_theme);
         let theme = &themes[active_theme];
         theme.apply(ctx);
         let browser = crate::file_browser::Browser {
@@ -625,7 +626,9 @@ impl Desk {
             arranging_layout: false,
             hidden_output_layout: None,
             themes,
+            theme_selection,
             active_theme,
+            system_theme,
             active: None,
             repos: HashMap::new(),
             restore_active,
@@ -722,6 +725,31 @@ impl Desk {
         if let Some(state) = self.repos.get_mut(path) {
             state.operation.feedback = Some((message, error));
         }
+    }
+
+    pub(crate) fn change_theme(&mut self, ctx: &egui::Context, action: ThemeAction) {
+        action.apply(&mut self.settings, &self.themes);
+        self.theme_selection = ThemeSelection::resolve(&self.themes, &self.settings);
+        self.save();
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn sync_theme(&mut self, ctx: &egui::Context) {
+        let system_theme = ctx.system_theme().or(self.system_theme);
+        let index = self.theme_selection.active(system_theme);
+        let theme = &self.themes[index];
+        if index != self.active_theme {
+            theme.apply(ctx);
+        }
+        // winit updates the native frame on system changes even in Refdesk's manual mode.
+        #[cfg(windows)]
+        if (index != self.active_theme || system_theme != self.system_theme)
+            && let Some(chrome) = &self.window_chrome
+        {
+            chrome.apply_theme(theme);
+        }
+        self.active_theme = index;
+        self.system_theme = system_theme;
     }
 
     pub fn save(&mut self) {

@@ -1,8 +1,10 @@
+use crate::settings::Settings;
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Deserializer, de};
 use std::{fs, io, path::Path};
 
 pub(crate) const DEFAULT_THEME_ID: &str = "warm-dark";
+pub(crate) const DEFAULT_LIGHT_THEME_ID: &str = "warm-light";
 const EXAMPLES: [(&str, &str); 2] = [
     (
         "neutral-light.json",
@@ -60,6 +62,86 @@ pub(crate) struct Theme {
     pub palette: Palette,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ThemeAction {
+    FollowSystem,
+    SelectManual(usize),
+    SelectSystem(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThemeSelection {
+    follow_system: bool,
+    manual: usize,
+    light: usize,
+    dark: usize,
+}
+
+impl ThemeSelection {
+    pub(crate) fn resolve(themes: &[Theme], settings: &Settings) -> Self {
+        let manual = themes
+            .iter()
+            .position(|theme| theme.id.eq_ignore_ascii_case(&settings.theme))
+            .unwrap_or_default();
+        let system = |id: &str, mode, default_id: &str| {
+            themes
+                .iter()
+                .position(|theme| theme.mode == mode && theme.id.eq_ignore_ascii_case(id))
+                .or_else(|| themes.iter().position(|theme| theme.id == default_id))
+                .expect("built-in theme is loaded")
+        };
+        Self {
+            follow_system: settings.follow_system_theme,
+            manual,
+            light: system(
+                &settings.system_light_theme,
+                egui::Theme::Light,
+                DEFAULT_LIGHT_THEME_ID,
+            ),
+            dark: system(
+                &settings.system_dark_theme,
+                egui::Theme::Dark,
+                DEFAULT_THEME_ID,
+            ),
+        }
+    }
+
+    pub(crate) fn active(self, system_theme: Option<egui::Theme>) -> usize {
+        match (self.follow_system, system_theme) {
+            (false, _) => self.manual,
+            (true, Some(egui::Theme::Light)) => self.light,
+            (true, _) => self.dark,
+        }
+    }
+
+    pub(crate) fn is_selected(self, action: ThemeAction) -> bool {
+        match action {
+            ThemeAction::FollowSystem => self.follow_system,
+            ThemeAction::SelectManual(index) => !self.follow_system && index == self.manual,
+            ThemeAction::SelectSystem(index) => index == self.light || index == self.dark,
+        }
+    }
+}
+
+impl ThemeAction {
+    pub(crate) fn apply(self, settings: &mut Settings, themes: &[Theme]) {
+        match self {
+            Self::FollowSystem => settings.follow_system_theme = true,
+            Self::SelectManual(index) => {
+                settings.follow_system_theme = false;
+                settings.theme.clone_from(&themes[index].id);
+            }
+            Self::SelectSystem(index) => {
+                let theme = &themes[index];
+                match theme.mode {
+                    egui::Theme::Light => settings.system_light_theme.clone_from(&theme.id),
+                    egui::Theme::Dark => settings.system_dark_theme.clone_from(&theme.id),
+                }
+            }
+        }
+    }
+}
+
 impl Theme {
     pub(crate) fn load(directory: &Path) -> Vec<Self> {
         use egui::Theme::{Dark, Light};
@@ -68,7 +150,7 @@ impl Theme {
             (DEFAULT_THEME_ID, "暖灰绿", Dark, WARM_DARK),
             ("cool-dark", "深蓝灰", Dark, COOL_DARK),
             ("cool-light", "冷白蓝", Light, COOL_LIGHT),
-            ("warm-light", "暖白棕", Light, WARM_LIGHT),
+            (DEFAULT_LIGHT_THEME_ID, "暖白棕", Light, WARM_LIGHT),
         ]
         .into_iter()
         .map(|(id, name, mode, palette)| Self {
@@ -473,6 +555,71 @@ mod tests {
 
     const LIGHT: &str = EXAMPLES[0].1;
     const DARK: &str = EXAMPLES[1].1;
+
+    #[test]
+    fn follow_system_theme_remembers_both_choices_across_manual_override_and_restart() {
+        use egui::Theme::{Dark, Light};
+
+        let directory = tempfile::tempdir().unwrap();
+        let theme_directory = directory.path().join("themes");
+        install_examples(&theme_directory).unwrap();
+        let themes = Theme::load(&theme_directory);
+        let index = |id| themes.iter().position(|theme| theme.id == id).unwrap();
+        let light = ThemeAction::SelectSystem(index("neutral-light"));
+        let dark = ThemeAction::SelectSystem(index("neutral-dark"));
+        let manual = ThemeAction::SelectManual(index("cool-light"));
+        let follow = ThemeAction::FollowSystem;
+        let mut settings = Settings::default();
+        for action in [follow, light, dark, manual] {
+            action.apply(&mut settings, &themes);
+        }
+        let mut settings: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let selection = ThemeSelection::resolve(&themes, &settings);
+        assert!(selection.is_selected(manual));
+        assert_eq!(selection.active(Some(Dark)), index("cool-light"));
+        assert!(selection.is_selected(light));
+        assert!(selection.is_selected(dark));
+
+        follow.apply(&mut settings, &themes);
+        let selection = ThemeSelection::resolve(&themes, &settings);
+        assert!(selection.is_selected(follow));
+        assert!(!selection.is_selected(manual));
+        assert_eq!(selection.active(Some(Light)), index("neutral-light"));
+        assert_eq!(selection.active(Some(Dark)), index("neutral-dark"));
+        assert_eq!(selection.active(None), index("neutral-dark"));
+        assert_eq!(settings.theme, "cool-light");
+    }
+
+    #[test]
+    fn follow_system_theme_falls_back_when_a_theme_is_missing_or_in_the_wrong_group() {
+        use egui::Theme::{Dark, Light};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            follow_system_theme: true,
+            system_light_theme: "custom-light".into(),
+            system_dark_theme: "custom-dark".into(),
+            ..Default::default()
+        };
+        let light = directory.path().join("custom-light.json");
+        let dark = directory.path().join("custom-dark.json");
+        fs::write(&dark, LIGHT).unwrap();
+        let themes = Theme::load(directory.path());
+        let selection = ThemeSelection::resolve(&themes, &settings);
+        assert_eq!(
+            themes[selection.active(Some(Light))].id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+        assert_eq!(themes[selection.active(Some(Dark))].id, DEFAULT_THEME_ID);
+
+        fs::write(&light, LIGHT).unwrap();
+        fs::write(&dark, DARK).unwrap();
+        let themes = Theme::load(directory.path());
+        let selection = ThemeSelection::resolve(&themes, &settings);
+        assert_eq!(themes[selection.active(Some(Light))].id, "custom-light");
+        assert_eq!(themes[selection.active(Some(Dark))].id, "custom-dark");
+    }
 
     #[test]
     fn installs_examples_once_and_preserves_existing_examples() {

@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
-use crate::{diff, git, theme::DEFAULT_THEME_ID};
+use crate::{
+    diff, git,
+    theme::{DEFAULT_LIGHT_THEME_ID, DEFAULT_THEME_ID},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolMode {
@@ -73,6 +76,9 @@ pub struct Settings {
     pub prefetch_history: bool,
     pub branch_selection: BTreeMap<PathBuf, git::HistoryScope>,
     pub theme: String,
+    pub(crate) follow_system_theme: bool,
+    pub(crate) system_light_theme: String,
+    pub(crate) system_dark_theme: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skipped_update_version: Option<String>,
     pub(crate) search_ignore_exceptions: BTreeMap<PathBuf, Vec<String>>,
@@ -90,6 +96,9 @@ impl Default for Settings {
             prefetch_history: true,
             branch_selection: BTreeMap::new(),
             theme: DEFAULT_THEME_ID.into(),
+            follow_system_theme: false,
+            system_light_theme: DEFAULT_LIGHT_THEME_ID.into(),
+            system_dark_theme: DEFAULT_THEME_ID.into(),
             skipped_update_version: None,
             search_ignore_exceptions: Default::default(),
             file_view: Default::default(),
@@ -113,10 +122,17 @@ pub(crate) fn themes_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        let path = config_path();
-        let bytes = match fs::read(&path) {
+        Self::load_from(&config_path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
+        let bytes = match fs::read(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                // Existing files missing these fields use the manual default.
+                return Ok(Self {
+                    follow_system_theme: true,
+                    ..Self::default()
+                });
             }
             result => result.with_context(|| format!("无法读取 {}", path.display()))?,
         };
@@ -447,12 +463,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_new_session_defaults_to_following_system_theme() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = Settings::load_from(&path).unwrap();
+        assert!(settings.follow_system_theme);
+        assert_eq!(settings.system_light_theme, DEFAULT_LIGHT_THEME_ID);
+        assert_eq!(settings.system_dark_theme, DEFAULT_THEME_ID);
+
+        fs::write(&path, r#"{"theme":"cool-light"}"#).unwrap();
+        let settings = Settings::load_from(&path).unwrap();
+        assert!(!settings.follow_system_theme);
+        assert_eq!(settings.theme, "cool-light");
+    }
+
+    #[test]
     fn old_and_unknown_theme_settings_keep_the_rest_of_the_session() {
         let old = r#"{"repositories":["repo"], "active":"repo", "changes_only":true}"#;
         let unknown = r#"{"repositories":["repo"], "active":"repo", "changes_only":true, "theme":"future-preset"}"#;
         for (config, id) in [(old, DEFAULT_THEME_ID), (unknown, "future-preset")] {
             let settings: Settings = serde_json::from_str(config).unwrap();
             assert_eq!(settings.theme, id);
+            assert!(!settings.follow_system_theme);
             assert_eq!(settings.repositories, [PathBuf::from("repo")]);
             assert_eq!(settings.active, Some(PathBuf::from("repo")));
             assert!(settings.changes_only);

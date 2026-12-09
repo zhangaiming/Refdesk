@@ -2,7 +2,7 @@ use crate::app::{Desk, Dialog};
 use crate::git::Operation;
 use crate::theme;
 #[cfg(not(target_os = "macos"))]
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeAction, ThemeSelection};
 #[cfg(not(target_os = "macos"))]
 use eframe::egui::UiBuilder;
 use eframe::egui::{
@@ -331,7 +331,7 @@ pub(crate) fn title_button(text: &str) -> egui::Button<'_> {
 
 #[cfg(not(target_os = "macos"))]
 enum AppearanceAction {
-    Select(usize),
+    Theme(ThemeAction),
     #[cfg(windows)]
     OpenDirectory,
 }
@@ -340,11 +340,39 @@ enum AppearanceAction {
 fn appearance_menu(
     ui: &mut egui::Ui,
     themes: &[Theme],
-    current: usize,
+    selection: ThemeSelection,
 ) -> egui::InnerResponse<Option<AppearanceAction>> {
     let menu = egui::menu::menu_custom_button(ui, title_button("外观"), |ui| {
         let colors = theme::palette(ui.ctx());
         ui.set_min_width(106.0);
+        if ui
+            .selectable_label(selection.is_selected(ThemeAction::FollowSystem), "跟随系统")
+            .clicked()
+        {
+            ui.close_menu();
+            return Some(AppearanceAction::Theme(ThemeAction::FollowSystem));
+        }
+        let system = ui.menu_button("跟随系统配色", |ui| {
+            let mut selected = None;
+            for (mode, label) in [
+                (egui::Theme::Light, "亮色时使用"),
+                (egui::Theme::Dark, "暗色时使用"),
+            ] {
+                let group = ui.menu_button(label, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            theme_choices(ui, themes, selection, mode, ThemeAction::SelectSystem)
+                        })
+                        .inner
+                });
+                if let Some(action) = group.inner.flatten() {
+                    selected = Some(action);
+                }
+            }
+            selected
+        });
+        ui.separator();
         let selected = egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
@@ -355,12 +383,10 @@ fn appearance_menu(
                         ui.separator();
                     }
                     ui.label(RichText::new(label).small().color(colors.muted));
-                    for (index, theme) in themes.iter().enumerate().filter(|(_, t)| t.mode == mode)
+                    if let Some(action) =
+                        theme_choices(ui, themes, selection, mode, ThemeAction::SelectManual)
                     {
-                        if ui.selectable_label(index == current, &theme.name).clicked() {
-                            selected = Some(index);
-                            ui.close_menu();
-                        }
+                        selected = Some(action);
                     }
                 }
                 selected
@@ -374,9 +400,39 @@ fn appearance_menu(
                 return Some(AppearanceAction::OpenDirectory);
             }
         }
-        selected.map(AppearanceAction::Select)
+        system
+            .inner
+            .flatten()
+            .or(selected)
+            .map(AppearanceAction::Theme)
     });
     egui::InnerResponse::new(menu.inner.flatten(), menu.response)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn theme_choices(
+    ui: &mut egui::Ui,
+    themes: &[Theme],
+    selection: ThemeSelection,
+    mode: egui::Theme,
+    action: fn(usize) -> ThemeAction,
+) -> Option<ThemeAction> {
+    let mut chosen = None;
+    for (index, theme) in themes
+        .iter()
+        .enumerate()
+        .filter(|(_, theme)| theme.mode == mode)
+    {
+        let action = action(index);
+        if ui
+            .selectable_label(selection.is_selected(action), &theme.name)
+            .clicked()
+        {
+            chosen = Some(action);
+            ui.close_menu();
+        }
+    }
+    chosen
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -738,6 +794,7 @@ impl eframe::App for Desk {
         }
         #[cfg(target_os = "macos")]
         self.process_native_menu(ctx);
+        self.sync_theme(ctx);
         let colors = theme::palette(ctx);
         self.position_capture(ctx);
         self.background_status(ctx);
@@ -812,8 +869,8 @@ impl eframe::App for Desk {
         }
         #[cfg(not(target_os = "macos"))]
         match next_theme {
-            Some(AppearanceAction::Select(index)) => {
-                self.select_theme(ctx, index);
+            Some(AppearanceAction::Theme(action)) => {
+                self.change_theme(ctx, action);
             }
             #[cfg(windows)]
             Some(AppearanceAction::OpenDirectory) => {
@@ -827,18 +884,6 @@ impl eframe::App for Desk {
 }
 
 impl Desk {
-    pub(crate) fn select_theme(&mut self, ctx: &egui::Context, index: usize) {
-        self.active_theme = index;
-        let theme = &self.themes[index];
-        self.settings.theme.clone_from(&theme.id);
-        theme.apply(ctx);
-        #[cfg(windows)]
-        if let Some(chrome) = &self.window_chrome {
-            chrome.apply_theme(theme);
-        }
-        self.save();
-    }
-
     #[cfg(not(target_os = "macos"))]
     fn title_bar(
         &mut self,
@@ -893,7 +938,7 @@ impl Desk {
         if check_update.clicked() {
             self.updater.check(ui.ctx(), true);
         }
-        let appearance = appearance_menu(&mut tools, &self.themes, self.active_theme);
+        let appearance = appearance_menu(&mut tools, &self.themes, self.theme_selection);
         let layout = self.layout_menu(&mut tools);
         let tools_bounds = diff_tools
             .rect

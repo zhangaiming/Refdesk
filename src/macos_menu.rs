@@ -1,5 +1,6 @@
 use crate::app::Desk;
 use crate::layout::Pane;
+use crate::theme::{ThemeAction, ThemeSelection};
 use crate::ui_layout::LayoutAction;
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -16,7 +17,7 @@ use std::cell::{Cell, RefCell};
 #[derive(Clone, Copy)]
 enum Command {
     Layout(LayoutAction),
-    Theme(usize),
+    Theme(ThemeAction),
     DiffTools,
     CheckUpdate,
 }
@@ -24,7 +25,7 @@ enum Command {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MenuState {
     arranging: bool,
-    theme: usize,
+    theme: ThemeSelection,
     visible: [bool; Pane::ALL.len()],
     blocked: bool,
 }
@@ -147,18 +148,30 @@ impl NativeMenu {
         }
 
         let appearance = submenu(mtm, &view, ns_string!("外观"));
-        for (mode, label) in [
-            (egui::Theme::Light, ns_string!("亮色")),
-            (egui::Theme::Dark, ns_string!("暗色")),
+        appearance.addItem(&target.item("跟随系统", "", Command::Theme(ThemeAction::FollowSystem)));
+        let system = submenu(mtm, &appearance, ns_string!("跟随系统配色"));
+        appearance.addItem(&NSMenuItem::separatorItem(mtm));
+        for (parent, labels, action) in [
+            (
+                &system,
+                ["亮色时使用", "暗色时使用"],
+                ThemeAction::SelectSystem as fn(usize) -> ThemeAction,
+            ),
+            (&appearance, ["亮色", "暗色"], ThemeAction::SelectManual),
         ] {
-            let group = submenu(mtm, &appearance, label);
-            for (index, theme) in desk
-                .themes
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.mode == mode)
+            for (mode, label) in [egui::Theme::Light, egui::Theme::Dark]
+                .into_iter()
+                .zip(labels)
             {
-                group.addItem(&target.item(&theme.name, "", Command::Theme(index)));
+                let group = submenu(mtm, parent, &NSString::from_str(label));
+                for (index, theme) in desk
+                    .themes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, theme)| theme.mode == mode)
+                {
+                    group.addItem(&target.item(&theme.name, "", Command::Theme(action(index))));
+                }
             }
         }
 
@@ -170,7 +183,7 @@ impl NativeMenu {
     pub(crate) fn sync(&self, desk: &Desk) {
         let state = MenuState {
             arranging: desk.arranging_layout,
-            theme: desk.active_theme,
+            theme: desk.theme_selection,
             visible: Pane::ALL.map(|pane| desk.settings.layout.root.has(pane)),
             blocked: desk.dialog.is_some() || desk.updater.visible(),
         };
@@ -194,7 +207,7 @@ impl NativeMenu {
                     enabled &= desk.can_toggle_pane(pane);
                     set_checked(item, desk.settings.layout.root.has(pane));
                 }
-                Command::Theme(index) => set_checked(item, index == state.theme),
+                Command::Theme(action) => set_checked(item, state.theme.is_selected(action)),
                 _ => {}
             }
             item.setEnabled(enabled);
@@ -214,7 +227,7 @@ impl Desk {
             }
             match command {
                 Command::Layout(action) => self.apply_layout_action(action),
-                Command::Theme(index) => self.select_theme(ctx, index),
+                Command::Theme(action) => self.change_theme(ctx, action),
                 Command::DiffTools => self.tools_open = true,
                 Command::CheckUpdate => self.updater.check(ctx, true),
             }
