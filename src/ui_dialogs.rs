@@ -11,6 +11,214 @@ use eframe::egui::{
     self, Align, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2,
     emath::GuiRounding, pos2,
 };
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+use crate::workbook_merge::{FormatSource, Merge, Save};
+
+type LoadedMerge = Result<Arc<Merge>, String>;
+
+pub(crate) struct WorkbookMergeDialog {
+    pub(crate) root: PathBuf,
+    path: String,
+    loading: mpsc::Receiver<LoadedMerge>,
+    merge: Option<LoadedMerge>,
+    edits: Vec<Option<String>>,
+    selected: usize,
+    format: Option<FormatSource>,
+    saving: bool,
+    pub(crate) saved: Option<Result<(), String>>,
+}
+
+impl WorkbookMergeDialog {
+    pub(crate) fn new(root: PathBuf, path: String, loading: mpsc::Receiver<LoadedMerge>) -> Self {
+        Self {
+            root,
+            path,
+            loading,
+            merge: None,
+            edits: Vec::new(),
+            selected: 0,
+            format: None,
+            saving: false,
+            saved: None,
+        }
+    }
+
+    fn show(&mut self, desk: &mut Desk, ui: &mut egui::Ui, opening: bool) -> bool {
+        if matches!(self.saved, Some(Ok(()))) {
+            return true;
+        }
+        if self.saved.is_some() {
+            self.saving = false;
+        }
+        if self.merge.is_none() {
+            self.merge = match self.loading.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("工作簿读取任务已结束".into())),
+            };
+            if let Some(Ok(merge)) = &self.merge {
+                self.edits.resize_with(merge.conflicts.len(), || None);
+            }
+        }
+        ui.label(&self.path);
+        match &self.merge {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在读取三个索引版本…");
+                });
+                false
+            }
+            Some(Err(error)) => {
+                ui.colored_label(theme::palette(ui.ctx()).warning, error);
+                false
+            }
+            Some(Ok(merge)) => {
+                let merge = Arc::clone(merge);
+                ui.add_enabled_ui(!self.saving, |ui| self.editor(desk, ui, opening, &merge))
+                    .inner
+            }
+        }
+    }
+
+    fn editor(
+        &mut self,
+        desk: &mut Desk,
+        ui: &mut egui::Ui,
+        opening: bool,
+        merge: &Arc<Merge>,
+    ) -> bool {
+        let remaining = self
+            .edits
+            .iter()
+            .filter(|edit| edit.as_ref().is_none_or(|text| text.trim().is_empty()))
+            .count();
+        ui.label(format!(
+            "{} 处冲突，剩余 {remaining} 处。单侧修改和相同修改已合并。",
+            merge.conflicts.len()
+        ));
+        if !merge.coordinates.is_empty() {
+            ui.label(format!(
+                "按单元格坐标比较的工作表：{}",
+                merge.coordinates.join("、")
+            ));
+        }
+        if let Some(conflict) = merge.conflicts.get(self.selected) {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.selected > 0, egui::Button::new("上一处"))
+                    .clicked()
+                {
+                    self.selected -= 1;
+                }
+                if ui
+                    .add_enabled(
+                        self.selected + 1 < merge.conflicts.len(),
+                        egui::Button::new("下一处"),
+                    )
+                    .clicked()
+                {
+                    self.selected += 1;
+                }
+                if ui
+                    .add_enabled(remaining > 0, egui::Button::new("下一处未解决"))
+                    .clicked()
+                {
+                    let count = self.edits.len();
+                    if let Some(index) = (1..=count)
+                        .map(|step| (self.selected + step) % count)
+                        .find(|&index| {
+                            self.edits[index]
+                                .as_ref()
+                                .is_none_or(|text| text.trim().is_empty())
+                        })
+                    {
+                        self.selected = index;
+                    }
+                }
+                ui.label(format!("{} / {}", self.selected + 1, merge.conflicts.len()));
+            });
+            let conflict = merge.conflicts.get(self.selected).unwrap_or(conflict);
+            ui.label(&conflict.location);
+            ui.columns(3, |columns| {
+                for (index, (column, label)) in columns
+                    .iter_mut()
+                    .zip(["Base", "Ours", "Theirs"])
+                    .enumerate()
+                {
+                    column.label(label);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("workbook-source", index, self.selected))
+                        .max_height(90.0)
+                        .show(column, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&conflict.texts[index]).monospace())
+                                    .wrap(),
+                            );
+                        });
+                    if column.button(format!("采用 {label}")).clicked() {
+                        self.edits[self.selected] = Some(conflict.texts[index].clone());
+                    }
+                }
+            });
+            ui.label("结果文本（保留 JSON 类型，null 表示删除）");
+            let mut result = self.edits[self.selected].clone().unwrap_or_default();
+            if egui::TextEdit::multiline(&mut result)
+                .id_salt(("workbook-resolution", self.selected))
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3)
+                .show(ui)
+                .response
+                .changed()
+            {
+                self.edits[self.selected] = Some(result);
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("保存格式");
+            egui::ComboBox::from_id_salt("workbook-format")
+                .selected_text(self.format.map_or("选择格式来源", FormatSource::label))
+                .show_ui(ui, |ui| {
+                    for source in [FormatSource::Ours, FormatSource::Theirs] {
+                        ui.selectable_value(&mut self.format, Some(source), source.label());
+                    }
+                });
+        });
+        if let Some(Err(error)) = &self.saved {
+            ui.colored_label(theme::palette(ui.ctx()).warning, error);
+        }
+        if self.saving {
+            ui.spinner();
+        }
+        let can_save =
+            self.format.is_some() && remaining == 0 && !desk.operations.contains(&self.root);
+        let mut submitted = false;
+        let ctx = ui.ctx().clone();
+        let closed =
+            confirmation_buttons(ui, "保存到工作树", can_save, false, opening, || {
+                let Some(format) = self.format else { return };
+                let save = Save {
+                    merge: Arc::clone(merge),
+                    resolutions: self.edits.iter().flatten().cloned().collect(),
+                    format,
+                };
+                desk.operate(
+                    &ctx,
+                    self.root.clone(),
+                    Operation::SaveWorkbookConflict(Arc::new(save)),
+                );
+                self.saving = desk.operations.contains(&self.root);
+                submitted = self.saving;
+                if submitted {
+                    self.saved = None;
+                }
+            });
+        closed && !submitted
+    }
+}
 
 pub(crate) fn dialog_window(ctx: &egui::Context, title: &str) -> egui::Window<'static> {
     egui::Window::new(title)
@@ -410,6 +618,7 @@ impl Desk {
         let colors = theme::palette(ctx);
         if let Some(mut dialog) = self.dialog.take() {
             let title = match &dialog {
+                Dialog::WorkbookMerge(_) => "合并 Luban 工作簿",
                 Dialog::NewBranch {
                     remote: Some(_), ..
                 } => "检出远程分支",
@@ -435,10 +644,12 @@ impl Desk {
             let modal = egui::Modal::new(modal_id).frame(dialog_frame(ctx));
             let opening = ctx.memory(|memory| memory.top_modal_layer() != Some(modal.area.layer()));
             let modal = modal.show(ctx, |ui| {
-                ui.set_width(420.0_f32.min(ctx.screen_rect().width()));
+                let width: f32 = if matches!(dialog, Dialog::WorkbookMerge(_)) { 760.0 } else { 420.0 };
+                ui.set_width(width.min(ctx.screen_rect().width()));
                 let closed = dialog_title(ui, title, self.focused);
                 let finished = dialog_body()
                     .show(ui, |ui| match &mut dialog {
+                        Dialog::WorkbookMerge(merge) => merge.show(self, ui, opening),
                         Dialog::NewBranch { root, name, remote } => {
                             if let Some(reference) = remote.as_deref() {
                                 ui.label(format!(
@@ -595,7 +806,8 @@ impl Desk {
                                 matches!(
                                     operation,
                                     Operation::Push
-                                        | Operation::DeleteFiles(_)
+                                        | Operation::DeleteFiles { mode: crate::git::DeleteMode::Permanent, .. }
+                                        | Operation::ResolveConflict { .. }
                                         | Operation::DiscardUnstaged
                                         | Operation::DiscardFiles { .. }
                                         | Operation::Recover { .. }

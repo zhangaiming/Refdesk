@@ -180,6 +180,22 @@ pub enum Area {
     Commit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteMode {
+    Trash,
+    Permanent,
+}
+
+impl DeleteMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Trash if cfg!(target_os = "macos") => "移到废纸篓",
+            Self::Trash => "移到回收站",
+            Self::Permanent => "永久删除",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
@@ -240,6 +256,76 @@ impl Change {
 pub struct Status {
     pub head: Option<String>,
     pub files: Vec<Change>,
+    pub(crate) conflicts: BTreeMap<String, ConflictStages>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    Base,
+    Ours,
+    Theirs,
+    Recreate,
+    StageDeletion,
+}
+
+impl ConflictChoice {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Base => "采用共同基础（Base）",
+            Self::Ours => "采用 Ours（索引第 2 阶段）",
+            Self::Theirs => "采用 Theirs（索引第 3 阶段）",
+            Self::Recreate => "重建冲突标记",
+            Self::StageDeletion => "暂存删除（解决冲突）",
+        }
+    }
+
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::Base => Some(0),
+            Self::Ours => Some(1),
+            Self::Theirs => Some(2),
+            Self::Recreate | Self::StageDeletion => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StageEntry {
+    mode: String,
+    oid: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictStages([Option<StageEntry>; 3], bool);
+
+impl ConflictStages {
+    pub(crate) fn supports(&self, choice: ConflictChoice) -> bool {
+        match choice {
+            ConflictChoice::Base => self.0[0].is_some(),
+            ConflictChoice::Ours | ConflictChoice::Theirs => {
+                self.0[1..].iter().any(Option::is_some)
+            }
+            ConflictChoice::Recreate => self.workbook(),
+            ConflictChoice::StageDeletion => self.worktree_missing(),
+        }
+    }
+
+    pub(crate) fn deletes(&self, choice: ConflictChoice) -> bool {
+        choice.index().is_some_and(|index| self.0[index].is_none())
+    }
+
+    pub(crate) fn worktree_missing(&self) -> bool {
+        self.1
+    }
+
+    pub(crate) fn workbook(&self) -> bool {
+        self.0[1..].iter().all(Option::is_some)
+            && self
+                .0
+                .iter()
+                .flatten()
+                .all(|entry| matches!(entry.mode.as_str(), "100644" | "100755"))
+    }
 }
 
 impl Status {
@@ -312,6 +398,8 @@ impl Status {
     pub(crate) fn replace_index_paths(&mut self, paths: &BTreeSet<String>, confirmed: Status) {
         self.files.retain(|file| !matches_status_paths(file, paths));
         self.files.extend(confirmed.files);
+        self.conflicts.retain(|path, _| !paths.contains(path));
+        self.conflicts.extend(confirmed.conflicts);
         self.sort_files();
     }
 
@@ -360,12 +448,13 @@ pub struct Submodule {
     pub available: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Version {
     Empty,
     Index,
     Worktree,
     ConflictOurs,
+    ConflictIndex { stage: u8, oid: String },
     ConflictWorktree,
     Head(String),
     Commit(String),
@@ -378,13 +467,16 @@ impl Version {
             Self::Index => "暂存区",
             Self::Worktree | Self::ConflictWorktree => "工作树",
             Self::ConflictOurs => "索引第 2 阶段",
+            Self::ConflictIndex { stage: 1, .. } => "索引第 1 阶段",
+            Self::ConflictIndex { stage: 2, .. } => "索引第 2 阶段",
+            Self::ConflictIndex { .. } => "索引第 3 阶段",
             Self::Head(_) => "HEAD",
             Self::Commit(id) => id.get(..8).unwrap_or(id),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compare {
     pub left: Version,
     pub right: Version,
@@ -964,6 +1056,7 @@ pub(crate) fn status_for_paths(root: &Path, paths: &BTreeSet<String>) -> Result<
     let mut fields = bytes.split(|&byte| byte == 0);
     let mut head = None;
     let mut files = Vec::new();
+    let mut conflicts = BTreeMap::new();
     while let Some(record) = fields.next() {
         if let Some(value) = record.strip_prefix(b"# branch.oid ") {
             let value = string(value);
@@ -981,13 +1074,21 @@ pub(crate) fn status_for_paths(root: &Path, paths: &BTreeSet<String>) -> Result<
         } else if record.starts_with(b"u ") {
             let parts: Vec<_> = record.splitn(11, |&byte| byte == b' ').collect();
             ensure!(parts.len() == 11, "无法读取冲突文件状态");
+            let path = string(parts[10]);
+            let stages = std::array::from_fn(|index| {
+                (parts[3 + index] != b"000000").then(|| StageEntry {
+                    mode: string(parts[3 + index]),
+                    oid: string(parts[7 + index]),
+                })
+            });
+            conflicts.insert(path.clone(), ConflictStages(stages, parts[6] == b"000000"));
             files.push(Change {
-                path: string(parts[10]),
+                path,
                 old_path: None,
                 code: 'U',
                 area: Area::Unstaged,
-                left_gitlink: parts[4] == b"160000",
-                right_gitlink: parts[6] == b"160000",
+                left_gitlink: parts[3] == b"160000" || parts[4] == b"160000",
+                right_gitlink: parts[5] == b"160000" || parts[6] == b"160000",
             });
         } else if record.starts_with(b"1 ") || record.starts_with(b"2 ") {
             let renamed = record[0] == b'2';
@@ -1021,6 +1122,7 @@ pub(crate) fn status_for_paths(root: &Path, paths: &BTreeSet<String>) -> Result<
     Ok(Status {
         head: head.context("工作树状态缺少 HEAD")?,
         files,
+        conflicts,
     })
 }
 
@@ -1164,6 +1266,43 @@ pub fn compare(file: &Change, details: Option<&Details>, head: Option<&str>) -> 
         left_gitlink: file.left_gitlink,
         right_gitlink: file.right_gitlink,
     }
+}
+
+pub(crate) fn compare_status(
+    file: &Change,
+    details: Option<&Details>,
+    status: Option<&Status>,
+) -> Compare {
+    let mut pair = compare(
+        file,
+        details,
+        status.and_then(|status| status.head.as_deref()),
+    );
+    if file.code == 'U'
+        && let Some(stages) = status.and_then(|status| status.conflicts.get(&file.path))
+    {
+        let version = |index: usize| {
+            stages.0[index]
+                .as_ref()
+                .map(|entry| Version::ConflictIndex {
+                    stage: (index + 1) as u8,
+                    oid: entry.oid.clone(),
+                })
+        };
+        let from = [1, 2, 0]
+            .into_iter()
+            .find(|index| stages.0[*index].is_some());
+        pair.left = from.and_then(version).unwrap_or(Version::Empty);
+        pair.left_gitlink = from
+            .and_then(|index| stages.0[index].as_ref())
+            .is_some_and(|entry| entry.mode == "160000");
+        pair.base = version(0).unwrap_or_else(|| pair.left.clone());
+        if stages.worktree_missing() {
+            pair.right = Version::Empty;
+            pair.right_gitlink = false;
+        }
+    }
+    pair
 }
 
 /// Extra rows for browsing; these never enter the worktree status used for writes.
@@ -1343,13 +1482,21 @@ fn snapshot_with(
             ensure!(bytes.len() as u64 <= MAX_SNAPSHOT, SnapshotLimit);
             Ok(bytes)
         }
-        Version::Index | Version::ConflictOurs | Version::Head(_) | Version::Commit(_) => {
+        Version::Index
+        | Version::ConflictOurs
+        | Version::ConflictIndex { .. }
+        | Version::Head(_)
+        | Version::Commit(_) => {
             let spec = match version {
                 Version::Head(id) | Version::Commit(id) => {
                     ensure!(oid(id), "无效的提交标识");
                     format!("{id}:{path}")
                 }
                 Version::ConflictOurs => format!(":2:{path}"),
+                Version::ConflictIndex { oid: id, .. } => {
+                    ensure!(oid(id), "无效的冲突对象标识");
+                    id.clone()
+                }
                 _ => format!(":{path}"),
             };
             let size = read(root, &["cat-file", "-s", &spec])?;
@@ -1443,6 +1590,7 @@ fn diff_snapshot_with(
                 &["rev-parse", "--verify", &format!("{id}:{path}")],
             )?)
         }
+        Version::ConflictIndex { oid, .. } => oid.clone(),
         Version::Worktree | Version::ConflictWorktree => {
             let module = worktree.join(relative);
             ensure!(module.join(".git").exists(), "子模块未检出");
@@ -1601,7 +1749,7 @@ pub fn base_snapshot(root: &Path, pair: &Compare) -> Result<Vec<u8>> {
         Version::Head(id) | Version::Commit(id) if pair.left_gitlink || pair.right_gitlink => {
             run(root, &["ls-tree", "-z", id, "--", path])?.starts_with(b"160000 ")
         }
-        Version::Index | Version::ConflictOurs => pair.left_gitlink,
+        Version::Index | Version::ConflictOurs | Version::ConflictIndex { .. } => pair.left_gitlink,
         _ => false,
     };
     if gitlink {
@@ -1633,7 +1781,16 @@ pub enum Operation {
     Stage(Vec<String>),
     Unstage(Vec<String>),
     StageAll,
-    DeleteFiles(Vec<String>),
+    DeleteFiles {
+        paths: Vec<String>,
+        mode: DeleteMode,
+    },
+    ResolveConflict {
+        path: String,
+        stages: ConflictStages,
+        choice: ConflictChoice,
+    },
+    SaveWorkbookConflict(std::sync::Arc<crate::workbook_merge::Save>),
     DiscardUnstaged,
     DiscardFiles {
         tracked: Vec<String>,
@@ -1902,7 +2059,9 @@ impl Operation {
             };
         }
         let (immediate, readback, refresh) = match self {
-            Self::DeleteFiles(_) => (ImmediateChange::None, None, RefreshScope::STATUS),
+            Self::DeleteFiles { .. }
+            | Self::ResolveConflict { .. }
+            | Self::SaveWorkbookConflict(_) => (ImmediateChange::None, None, RefreshScope::STATUS),
             Self::DiscardUnstaged | Self::DiscardFiles { .. } => {
                 let paths = match self {
                     Self::DiscardFiles { tracked, untracked }
@@ -1984,7 +2143,13 @@ impl Operation {
         } else if matches!(self, Self::Push | Self::PushNewUpstream { .. }) {
             RefreshScope::HISTORY
         } else if self.requires_idle_worktree()
-            || matches!(self, Self::DiscardFiles { .. } | Self::DeleteFiles(_))
+            || matches!(
+                self,
+                Self::DiscardFiles { .. }
+                    | Self::DeleteFiles { .. }
+                    | Self::ResolveConflict { .. }
+                    | Self::SaveWorkbookConflict(_)
+            )
         {
             RefreshScope::STATUS
         } else {
@@ -2013,7 +2178,9 @@ impl Operation {
             Self::Stage(_) => "stage",
             Self::Unstage(_) => "unstage",
             Self::StageAll => "stage_all",
-            Self::DeleteFiles(_) => "delete_files",
+            Self::DeleteFiles { .. } => "delete_files",
+            Self::ResolveConflict { .. } => "resolve_conflict",
+            Self::SaveWorkbookConflict(_) => "save_workbook_conflict",
             Self::DiscardUnstaged | Self::DiscardFiles { .. } => "discard_unstaged",
             Self::Commit(_) => "commit",
             Self::Amend { .. } => "commit_amend",
@@ -2085,10 +2252,43 @@ impl Operation {
                 args
             }
             Self::StageAll => vec!["add", "--all", "--", "."],
-            Self::DeleteFiles(paths) => {
+            Self::ResolveConflict {
+                path,
+                stages,
+                choice,
+            } => {
+                return resolve_conflict(root, path, stages, *choice);
+            }
+            Self::SaveWorkbookConflict(save) => return save.execute(root),
+            Self::DeleteFiles { paths, mode } => {
                 let targets = deletion_targets(root, paths)?;
-                crate::desktop::move_to_trash(&targets)?;
-                return Ok(format!("已删除 {} 个工作树文件", targets.len()));
+                match mode {
+                    DeleteMode::Trash => {
+                        crate::desktop::move_to_trash(&targets).with_context(|| {
+                            format!("无法将文件移到系统{}", crate::desktop::TRASH_NAME)
+                        })?
+                    }
+                    DeleteMode::Permanent => {
+                        for (path, target) in paths.iter().zip(&targets) {
+                            std::fs::remove_file(target)
+                                .with_context(|| format!("无法永久删除「{path}」"))?;
+                        }
+                    }
+                }
+                for (path, target) in paths.iter().zip(&targets) {
+                    match std::fs::symlink_metadata(target) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error).with_context(|| format!("无法核对「{path}」"));
+                        }
+                        Ok(_) => bail!("「{path}」仍在工作树中"),
+                    }
+                }
+                return Ok(format!(
+                    "已处理 {} 个工作树文件（{}）",
+                    targets.len(),
+                    mode.label()
+                ));
             }
             Self::DiscardUnstaged => {
                 validate_worktree_restore(root)?;
@@ -2343,6 +2543,97 @@ fn deletion_targets(root: &Path, paths: &[String]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+pub(crate) fn verify_conflict(root: &Path, path: &str, stages: &ConflictStages) -> Result<PathBuf> {
+    let file = check_discard_path(root, path, false)?;
+    let status = status_for_paths(root, &BTreeSet::from([path.to_owned()]))?;
+    ensure!(
+        status
+            .conflicts
+            .get(path)
+            .is_some_and(|current| current.0 == stages.0),
+        "索引中的冲突版本已变化，请重新打开"
+    );
+    ensure!(
+        stages
+            .0
+            .iter()
+            .flatten()
+            .all(|entry| entry.mode != "160000"),
+        "请在子模块中处理冲突"
+    );
+    Ok(file)
+}
+
+pub(crate) const MAX_MERGE_WORKBOOK_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn conflict_blobs(root: &Path, stages: &ConflictStages) -> Result<[Option<Vec<u8>>; 3]> {
+    let mut blobs = [None, None, None];
+    for (blob, entry) in blobs.iter_mut().zip(&stages.0) {
+        if let Some(entry) = entry {
+            let size: u64 = trim(&run(root, &["cat-file", "-s", &entry.oid])?).parse()?;
+            ensure!(size <= MAX_MERGE_WORKBOOK_BYTES, "工作簿超过合并大小上限");
+            *blob = Some(run(root, &["cat-file", "blob", &entry.oid])?);
+        }
+    }
+    Ok(blobs)
+}
+
+fn resolve_conflict(
+    root: &Path,
+    path: &str,
+    stages: &ConflictStages,
+    choice: ConflictChoice,
+) -> Result<String> {
+    let file = verify_conflict(root, path, stages)?;
+    ensure!(stages.supports(choice), "该冲突缺少所需版本");
+    if choice == ConflictChoice::StageDeletion {
+        match std::fs::symlink_metadata(file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("无法核对工作树文件"),
+            Ok(_) => bail!("工作树文件已重新出现，请刷新后重新选择"),
+        }
+        checked(output(
+            root,
+            &["update-index", "--force-remove", "--", path],
+            false,
+        )?)?;
+        return Ok("已暂存删除并解决冲突".into());
+    }
+    if let Some(index) = choice.index() {
+        if let Some(entry) = &stages.0[index] {
+            let stage = format!("--stage={}", index + 1);
+            checked(output(
+                root,
+                &["checkout-index", "--force", &stage, "--", path],
+                false,
+            )?)?;
+            let cache = format!("{},{},{}", entry.mode, entry.oid, path);
+            checked(output(
+                root,
+                &["update-index", "--cacheinfo", &cache],
+                false,
+            )?)?;
+        } else {
+            checked(output(root, &["rm", "-f", "--", path], false)?)?;
+        }
+        return Ok("已暂存冲突解决结果".into());
+    }
+
+    ensure!(
+        conflict_blobs(root, stages)?
+            .iter()
+            .flatten()
+            .all(|blob| !blob.contains(&0)),
+        "二进制文件无法重建文本冲突标记"
+    );
+    checked(output(
+        root,
+        &["checkout", "--conflict=merge", "--", path],
+        false,
+    )?)?;
+    Ok("已重建冲突标记".into())
+}
+
 fn check_discard_path(root: &Path, path: &str, untracked: bool) -> Result<PathBuf> {
     let relative = safe_relative(path)?;
     let mut current = root.to_path_buf();
@@ -2402,6 +2693,7 @@ mod tests {
         };
         let status = Status {
             head: None,
+            conflicts: BTreeMap::new(),
             files: vec![
                 file("普通.txt"),
                 file("nested/"),
@@ -2517,6 +2809,7 @@ mod tests {
         }
         let mut cached = Status {
             head: Some(commit),
+            conflicts: BTreeMap::new(),
             files: (0..40)
                 .map(|index| Change {
                     path: format!("file-{index}"),
@@ -2560,6 +2853,7 @@ mod tests {
         rename.old_path = Some("before.txt".into());
         let mut state = Status {
             head: None,
+            conflicts: BTreeMap::new(),
             files: vec![
                 row("edited.txt", Area::Unstaged, 'M'),
                 row("added.txt", Area::Staged, 'A'),
@@ -3118,6 +3412,163 @@ mod tests {
             assert!(deletion_targets(root, &[selected.clone(), invalid.into()]).is_err());
             assert!(root.join(&selected).is_file());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_deletion_removes_worktree_files_and_preserves_index() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        let path = "子目录/staged file.txt";
+        let untracked = "untracked.txt";
+        std::fs::create_dir(root.join("子目录"))?;
+        std::fs::write(root.join(path), "index contents\n")?;
+        Operation::Stage(vec![path.into()]).execute(root)?;
+        std::fs::write(root.join(path), "unstaged contents\n")?;
+        std::fs::write(root.join(untracked), "untracked\n")?;
+        Operation::DeleteFiles {
+            paths: vec![path.into(), untracked.into()],
+            mode: DeleteMode::Permanent,
+        }
+        .execute(root)?;
+        assert!(!root.join(path).exists());
+        assert!(!root.join(untracked).exists());
+        assert_eq!(
+            snapshot(root, &Version::Index, path, false)?,
+            b"index contents\n"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the Windows Recycle Bin"]
+    fn windows_recycle_removes_nested_files_from_worktree() -> Result<()> {
+        let sandbox = tempfile::Builder::new()
+            .prefix("refdesk-recycle-")
+            .tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        let path = "子目录/refdesk recycle probe.txt";
+        std::fs::create_dir(root.join("子目录"))?;
+        std::fs::write(root.join(path), "Refdesk recycle test")?;
+        Operation::DeleteFiles {
+            paths: vec![path.into()],
+            mode: DeleteMode::Trash,
+        }
+        .execute(root)?;
+        assert!(!root.join(path).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_uses_git_stages_recovers_markers_and_accepts_a_deleted_side() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        let git = |args: &[&str]| checked(output(root, args, false)?);
+        let paths = [" ours.txt", "theirs, é.txt", "base.txt", "deleted.txt"];
+        let write = |content: &str| -> Result<()> {
+            for path in paths {
+                std::fs::write(root.join(path), content)?;
+            }
+            Ok(())
+        };
+        write("base\n")?;
+        git(&["add", "."])?;
+        git(&["commit", "-m", "base"])?;
+        git(&["switch", "-c", "topic"])?;
+        write("theirs\n")?;
+        std::fs::remove_file(root.join(paths[3]))?;
+        git(&["commit", "-am", "topic"])?;
+        git(&["switch", "-c", "review", "HEAD^"])?;
+        write("ours\n")?;
+        git(&["commit", "-am", "review"])?;
+        assert!(git(&["merge", "topic"]).is_err());
+        let stages = status(root)?.conflicts;
+        let resolve = |path: &str, choice| {
+            Operation::ResolveConflict {
+                path: path.into(),
+                stages: stages[path].clone(),
+                choice,
+            }
+            .execute(root)
+        };
+        std::fs::write(root.join(paths[0]), "edited\n")?;
+        resolve(paths[0], ConflictChoice::Recreate)?;
+        assert!(std::fs::read_to_string(root.join(paths[0]))?.starts_with("<<<<<<< "));
+        assert_eq!(status(root)?.conflicts, stages);
+        for (path, choice, expected) in [
+            (paths[0], ConflictChoice::Ours, b"ours\n".as_slice()),
+            (paths[1], ConflictChoice::Theirs, b"theirs\n".as_slice()),
+            (paths[2], ConflictChoice::Base, b"base\n".as_slice()),
+        ] {
+            resolve(path, choice)?;
+            assert_eq!(std::fs::read(root.join(path))?, expected);
+            assert_eq!(snapshot(root, &Version::Index, path, false)?, expected);
+            assert!(resolve(path, choice).is_err());
+        }
+        resolve(paths[3], ConflictChoice::Theirs)?;
+        assert!(!root.join(paths[3]).exists());
+        assert!(status(root)?.conflicts.is_empty());
+        assert!(snapshot(root, &Version::Index, paths[3], false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn removed_modify_delete_conflict_compares_existing_stage_and_stages_only_the_deletion()
+    -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path();
+        log_fixture(root)?;
+        let git = |args: &[&str]| checked(output(root, args, false)?);
+        let path = "tools/wg_200005.json";
+        let file = root.join(path);
+        std::fs::create_dir(root.join("tools"))?;
+        std::fs::write(&file, "{}\n")?;
+        git(&["add", "."])?;
+        git(&["commit", "-m", "base"])?;
+        git(&["switch", "-c", "topic"])?;
+        std::fs::write(&file, "{\"edited\":true}\n")?;
+        git(&["commit", "-am", "edit"])?;
+        git(&["switch", "main"])?;
+        git(&["rm", "--", path])?;
+        git(&["commit", "-m", "delete"])?;
+        assert!(git(&["merge", "topic"]).is_err());
+        assert!(file.is_file());
+        Operation::DeleteFiles {
+            paths: vec![path.into()],
+            mode: DeleteMode::Permanent,
+        }
+        .execute(root)?;
+        let state = status(root)?;
+        let stages = &state.conflicts[path];
+        assert!(stages.worktree_missing());
+        assert!(stages.deletes(ConflictChoice::Ours));
+        let change = state.files.iter().find(|file| file.path == path).unwrap();
+        let pair = compare_status(change, None, Some(&state));
+        assert!(matches!(pair.left, Version::ConflictIndex { stage: 3, .. }));
+        assert!(matches!(pair.base, Version::ConflictIndex { stage: 1, .. }));
+        assert_eq!(pair.right, Version::Empty);
+        assert_eq!(
+            diff_snapshot(root, &pair.left, path, false)?,
+            b"{\"edited\":true}\n"
+        );
+        let operation = Operation::ResolveConflict {
+            path: path.into(),
+            stages: stages.clone(),
+            choice: ConflictChoice::StageDeletion,
+        };
+        std::fs::write(&file, "restored")?;
+        assert!(operation.execute(root).is_err());
+        assert_eq!(std::fs::read(&file)?, b"restored");
+        assert_eq!(status(root)?.conflict_count(), 1);
+        std::fs::remove_file(&file)?;
+        operation.execute(root)?;
+        assert!(run(root, &["ls-files", "--stage", "--", path])?.is_empty());
+        assert!(!file.exists());
+        assert_eq!(status(root)?.conflict_count(), 0);
         Ok(())
     }
 

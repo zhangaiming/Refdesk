@@ -1070,7 +1070,8 @@ mod tests {
             ctx.set_visuals(visuals);
             let row = find(&mut desk, name, true);
             click(&mut desk, row, PointerButton::Secondary);
-            find(&mut desk, "删除", false);
+            find(&mut desk, crate::git::DeleteMode::Trash.label(), false);
+            find(&mut desk, "永久删除", false);
             find(&mut desk, "打开方式", false);
             assert_eq!(
                 frame(&mut desk, vec![])
@@ -1114,7 +1115,7 @@ mod tests {
         press(&mut desk, egui::Key::A);
         press(&mut desk, egui::Key::D);
         assert!(
-            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {operation:crate::git::Operation::DeleteFiles(paths),..}) if paths == ["example.cs","report.CsV"])
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {operation:crate::git::Operation::DeleteFiles { paths, mode: crate::git::DeleteMode::Trash },..}) if paths == ["example.cs","report.CsV"])
         );
         for destination in [crate::git::Area::Staged, crate::git::Area::Unstaged] {
             press(&mut desk, egui::Key::A);
@@ -1484,9 +1485,19 @@ mod tests {
         let batch = batch_directory(&mut desk);
         click(&mut desk, batch, PointerButton::Primary);
         let paths = ["batch/child/two.txt", "batch/one.txt"];
-        for (theme_id, label) in [
-            ("cool-light", "删除目录内文件 (2)…"),
-            ("warm-dark", "丢弃目录内改动 (2)…"),
+        let trash_label = format!("移到{}：目录内文件 (2)…", crate::desktop::TRASH_NAME);
+        for (theme_id, label, expected_mode) in [
+            (
+                "cool-light",
+                trash_label.as_str(),
+                Some(crate::git::DeleteMode::Trash),
+            ),
+            (
+                "warm-dark",
+                "永久删除目录内文件 (2)…",
+                Some(crate::git::DeleteMode::Permanent),
+            ),
+            ("warm-dark", "丢弃目录内改动 (2)…", None),
         ] {
             themes
                 .iter()
@@ -1501,9 +1512,13 @@ mod tests {
                 panic!("missing confirmation for {label}")
             };
             let mut affected = match operation {
-                crate::git::Operation::DeleteFiles(paths) => paths,
+                crate::git::Operation::DeleteFiles { paths, mode }
+                    if Some(mode) == expected_mode =>
+                {
+                    paths
+                }
                 crate::git::Operation::DiscardFiles { tracked, untracked }
-                    if tracked.is_empty() =>
+                    if tracked.is_empty() && expected_mode.is_none() =>
                 {
                     untracked
                 }

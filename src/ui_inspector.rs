@@ -1,7 +1,7 @@
 use crate::app::{Desk, Dialog, FileSelection, Selection};
 use crate::desktop::TRASH_NAME;
 use crate::file_browser::DirectoryMenu;
-use crate::git::{Area, Change, Operation};
+use crate::git::{Area, Change, ConflictChoice, ConflictStages, DeleteMode, Operation};
 use crate::theme;
 use crate::ui::{
     MULTI_SELECT_MODIFIER, ROW, centered_baseline, click_modifiers, filter_field, fit_line,
@@ -1025,6 +1025,7 @@ impl Desk {
             chat_target: &mut self.file_chat_target,
             chat_pending: &mut self.file_chat_pending,
             worktree,
+            status: state.and_then(|state| state.status.as_ref()),
             can_update_index: self
                 .active
                 .as_ref()
@@ -1059,6 +1060,7 @@ impl Desk {
             chosen,
             external,
             operation,
+            merge_workbook,
             #[cfg(windows)]
             open,
         } = actions;
@@ -1119,21 +1121,62 @@ impl Desk {
         if let Some(path) = open {
             self.open_conflict_file(&path);
         }
+        if let (Some((path, stages)), Some(root)) = (merge_workbook, self.active.clone()) {
+            self.open_workbook_merge(ctx, root, path, stages);
+        }
         let (Some(operation), Some(root)) = (operation, self.active.clone()) else {
             return;
         };
         match operation {
-            Operation::DeleteFiles(paths) => {
+            Operation::ResolveConflict {
+                ref path,
+                ref stages,
+                choice,
+            } => {
+                let action = if choice == ConflictChoice::StageDeletion {
+                    "文件已从工作树移除。暂存删除并解决这个冲突"
+                } else if stages.deletes(choice) {
+                    "采用所选版本的删除结果并暂存"
+                } else if choice == ConflictChoice::Recreate {
+                    "覆盖工作树文件并重建冲突标记"
+                } else {
+                    "覆盖工作树文件并暂存所选版本"
+                };
+                self.dialog = Some(Dialog::Operation {
+                    root,
+                    title: choice.label(),
+                    question: format!("{action}？\n{path}"),
+                    operation,
+                });
+            }
+            Operation::DeleteFiles { ref paths, mode } => {
                 let target = if paths.len() == 1 {
                     format!("「{}」", paths[0])
                 } else {
                     format!("这 {} 个文件", paths.len())
                 };
+                let conflict_selected = self
+                    .state()
+                    .and_then(|state| state.status.as_ref())
+                    .is_some_and(|status| {
+                        paths.iter().any(|path| status.conflicts.contains_key(path))
+                    });
+                let mut question = match mode {
+                    DeleteMode::Trash => {
+                        format!("将{target}从工作树移到{TRASH_NAME}？暂存区中的版本会保留。")
+                    }
+                    DeleteMode::Permanent => format!(
+                        "永久删除工作树中的{target}？\n文件不会进入{TRASH_NAME}。暂存区中的版本会保留。"
+                    ),
+                };
+                if conflict_selected {
+                    question.push_str("\n冲突文件移除后，可用「暂存删除」解决冲突。");
+                }
                 self.dialog = Some(Dialog::Operation {
                     root,
-                    title: "删除",
-                    question: format!("将{target}从工作树移到{TRASH_NAME}？暂存区中的版本会保留。"),
-                    operation: Operation::DeleteFiles(paths),
+                    title: mode.label(),
+                    question,
+                    operation,
                 });
             }
             Operation::DiscardFiles { tracked, untracked } => {
@@ -1280,6 +1323,7 @@ pub(crate) struct FileActions {
     pub chosen: Option<Change>,
     external: bool,
     operation: Option<Operation>,
+    merge_workbook: Option<(String, ConflictStages)>,
     #[cfg(windows)]
     open: Option<String>,
 }
@@ -1298,6 +1342,7 @@ pub(crate) struct FileRows<'a> {
     pub chat_target: &'a mut Option<crate::chat_draft::Target>,
     pub chat_pending: &'a mut Option<std::sync::mpsc::Receiver<bool>>,
     pub worktree: bool,
+    pub status: Option<&'a crate::git::Status>,
     pub can_update_index: bool,
     pub details_busy: bool,
     pub status_busy: bool,
@@ -1307,7 +1352,7 @@ pub(crate) struct FileRows<'a> {
 enum FileCommand {
     ToggleStage,
     Discard,
-    Delete,
+    Delete(DeleteMode),
 }
 
 fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
@@ -1327,7 +1372,7 @@ fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
         }
         let command = match key {
             egui::Key::Z => FileCommand::Discard,
-            egui::Key::D => FileCommand::Delete,
+            egui::Key::D => FileCommand::Delete(DeleteMode::Trash),
             egui::Key::T => FileCommand::ToggleStage,
             _ => return None,
         };
@@ -1342,6 +1387,7 @@ fn file_write_menu(
     targets: &[&Change],
     clicked: Option<&Change>,
     enabled: bool,
+    status: Option<&crate::git::Status>,
 ) -> Option<FileCommand> {
     let first = *targets.first()?;
     if first.area == Area::Commit {
@@ -1350,7 +1396,7 @@ fn file_write_menu(
     let count = targets.len();
     let button = |ui: &mut egui::Ui, label: String, key: &str, allowed| {
         let mut button = egui::Button::new(label);
-        if clicked.is_some() {
+        if clicked.is_some() && !key.is_empty() {
             button = button.shortcut_text(format!("{MULTI_SELECT_MODIFIER}+{key}"));
         }
         let pressed = ui.add_enabled(enabled && allowed, button).clicked();
@@ -1359,19 +1405,28 @@ fn file_write_menu(
         }
         pressed
     };
-    if clicked.is_none_or(deletable_row) {
-        let label = if clicked.is_none() {
-            format!("删除目录内文件 ({count})…")
-        } else {
-            "删除".into()
-        };
-        if button(ui, label, "D", targets.iter().copied().all(deletable_row)) {
-            return Some(FileCommand::Delete);
+    let deletable = |file: &Change| deletable_row(file, status);
+    if clicked.is_none_or(deletable) {
+        let allowed = targets.iter().copied().all(deletable);
+        for (mode, key) in [(DeleteMode::Trash, "D"), (DeleteMode::Permanent, "")] {
+            let label = if clicked.is_none() {
+                match mode {
+                    DeleteMode::Trash => format!("移到{TRASH_NAME}：目录内文件 ({count})…"),
+                    DeleteMode::Permanent => format!("永久删除目录内文件 ({count})…"),
+                }
+            } else {
+                mode.label().to_owned()
+            };
+            if button(ui, label, key, allowed) {
+                return Some(FileCommand::Delete(mode));
+            }
         }
     }
     let index_count = targets.iter().filter(|file| !file.browse_only()).count();
     if index_count > 0 && clicked.is_none_or(|file| !file.browse_only()) {
+        let missing = count == 1 && missing_conflict(first, status).is_some();
         let label = match clicked {
+            _ if missing => ConflictChoice::StageDeletion.label().into(),
             None if first.area == Area::Staged => format!("取消暂存目录内文件 ({index_count})"),
             None => format!("暂存目录内文件 ({index_count})"),
             Some(_) if count > 1 => index_batch_label(first.area, index_count),
@@ -1400,10 +1455,24 @@ fn file_write_menu(
 }
 
 impl FileCommand {
-    fn operation(self, targets: &[&Change]) -> Option<Operation> {
+    fn operation(
+        self,
+        targets: &[&Change],
+        status: Option<&crate::git::Status>,
+    ) -> Option<Operation> {
         let first = *targets.first()?;
         if first.area == Area::Commit {
             return None;
+        }
+        if targets.len() == 1
+            && matches!(self, Self::ToggleStage | Self::Delete(_))
+            && let Some(stages) = missing_conflict(first, status)
+        {
+            return Some(Operation::ResolveConflict {
+                path: first.path.clone(),
+                stages: stages.clone(),
+                choice: ConflictChoice::StageDeletion,
+            });
         }
         match self {
             Self::ToggleStage if targets.len() == 1 => first.index_operation(),
@@ -1422,16 +1491,32 @@ impl FileCommand {
                         .collect(),
                 })
             }
-            Self::Delete if targets.iter().copied().all(deletable_row) => Some(
-                Operation::DeleteFiles(targets.iter().map(|file| file.path.clone()).collect()),
-            ),
-            Self::Delete => None,
+            Self::Delete(mode) if targets.iter().all(|file| deletable_row(file, status)) => {
+                Some(Operation::DeleteFiles {
+                    paths: targets.iter().map(|file| file.path.clone()).collect(),
+                    mode,
+                })
+            }
+            Self::Delete(_) => None,
         }
     }
 }
 
-fn deletable_row(file: &Change) -> bool {
-    file.area != Area::Commit && !file.is_gitlink() && file.code != 'D' && !file.path.ends_with('/')
+fn missing_conflict<'a>(
+    file: &Change,
+    status: Option<&'a crate::git::Status>,
+) -> Option<&'a ConflictStages> {
+    status
+        .and_then(|status| status.conflicts.get(&file.path))
+        .filter(|stages| !file.is_gitlink() && stages.worktree_missing())
+}
+
+fn deletable_row(file: &Change, status: Option<&crate::git::Status>) -> bool {
+    file.area != Area::Commit
+        && !file.is_gitlink()
+        && file.code != 'D'
+        && !file.path.ends_with('/')
+        && missing_conflict(file, status).is_none()
 }
 
 impl FileRows<'_> {
@@ -1459,6 +1544,7 @@ impl FileRows<'_> {
             chat_pending,
             worktree,
             can_update_index,
+            status,
             details_busy,
             status_busy,
             status_error,
@@ -1478,6 +1564,7 @@ impl FileRows<'_> {
         let mut open = None;
         let mut operation = None;
         let search_id = ui.id().with("file-search");
+        let mut merge_workbook = None;
         let mut select_all = None;
         let mut select_all_anchor = None;
         if listing_changed
@@ -1719,10 +1806,14 @@ impl FileRows<'_> {
                                     }
                                     if worktree {
                                         ui.separator();
-                                        if let Some(command) =
-                                            file_write_menu(ui, &targets, None, can_update_index)
-                                        {
-                                            operation = command.operation(&targets);
+                                        if let Some(command) = file_write_menu(
+                                            ui,
+                                            &targets,
+                                            None,
+                                            can_update_index,
+                                            status,
+                                        ) {
+                                            operation = command.operation(&targets, status);
                                         }
                                     }
 
@@ -1794,6 +1885,38 @@ impl FileRows<'_> {
                             painter.layout_no_wrap(file.code.to_string(), code_font.clone(), color);
                         let inset = tree_indent(depth, rect);
                         paint_baseline(painter, rect.left() + inset + 6.0, baseline, code, color);
+                        let missing_conflict = missing_conflict(file, status);
+                        let worktree_deleted = missing_conflict.is_some()
+                            || (worktree && area == Area::Unstaged && file.code == 'D');
+                        let name_color = match (file.code, area) {
+                            ('U', _) => colors.removed.foreground,
+                            (_, Area::Staged) => colors.added.foreground,
+                            _ => colors.text,
+                        };
+                        let name_x = rect.left() + inset + FILE_NAME_INSET;
+                        let mut right = right;
+                        if worktree_deleted {
+                            let status_width = ((right - name_x - FILE_COLUMN_GAP) * 0.55).max(0.0);
+                            let full = painter.layout_no_wrap(
+                                "工作树已删除".into(),
+                                name_font.clone(),
+                                colors.warning,
+                            );
+                            let marker = if full.size().x <= status_width {
+                                full
+                            } else {
+                                fit_line(
+                                    painter,
+                                    "已删除".into(),
+                                    name_font.clone(),
+                                    colors.warning,
+                                    status_width,
+                                )
+                            };
+                            let x = right - marker.size().x;
+                            paint_baseline(painter, x, baseline, marker, colors.warning);
+                            right = (x - FILE_COLUMN_GAP).max(name_x);
+                        }
                         let (short, directory) = file_name_and_directory(&file.path);
                         let label = if file.is_gitlink() {
                             format!("{short} · Gitlink")
@@ -1809,7 +1932,6 @@ impl FileRows<'_> {
                         } else {
                             label
                         };
-                        let name_x = rect.left() + inset + FILE_NAME_INSET;
                         let mut name_width = (right - name_x).max(0.0);
                         if !options.tree && !directory.is_empty() {
                             let text_width = (name_width - FILE_COLUMN_GAP).max(0.0);
@@ -1852,8 +1974,8 @@ impl FileRows<'_> {
                             name_width = text_width - directory_size;
                         }
                         let name =
-                            fit_line(painter, label, name_font.clone(), colors.text, name_width);
-                        paint_baseline(painter, name_x, baseline, name, colors.text);
+                            fit_line(painter, label, name_font.clone(), name_color, name_width);
+                        paint_baseline(painter, name_x, baseline, name, name_color);
                         if response.clicked() {
                             response.request_focus();
                             let modifiers = click_modifiers(&response);
@@ -2016,18 +2138,76 @@ impl FileRows<'_> {
                                 ui.ctx().copy_text(file.path.clone());
                                 ui.close_menu();
                             }
+                            if worktree
+                                && file.code == 'U'
+                                && !file.is_gitlink()
+                                && let Some(stages) =
+                                    status.and_then(|status| status.conflicts.get(&file.path))
+                            {
+                                ui.separator();
+                                if crate::workbook_merge::supported_path(&file.path)
+                                    && ui
+                                        .add_enabled(
+                                            can_update_index && stages.workbook(),
+                                            egui::Button::new("合并 Luban 工作簿…"),
+                                        )
+                                        .clicked()
+                                {
+                                    merge_workbook = Some((file.path.clone(), stages.clone()));
+                                    ui.close_menu();
+                                }
+                                for choice in [
+                                    ConflictChoice::Ours,
+                                    ConflictChoice::Theirs,
+                                    ConflictChoice::Base,
+                                    ConflictChoice::Recreate,
+                                ] {
+                                    if choice == ConflictChoice::Recreate
+                                        && crate::diff::is_workbook(&file.path)
+                                    {
+                                        continue;
+                                    }
+                                    let label = if stages.deletes(choice) && stages.supports(choice)
+                                    {
+                                        format!("{} · 删除文件", choice.label())
+                                    } else {
+                                        choice.label().to_owned()
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            can_update_index && stages.supports(choice),
+                                            egui::Button::new(label),
+                                        )
+                                        .clicked()
+                                    {
+                                        operation = Some(Operation::ResolveConflict {
+                                            path: file.path.clone(),
+                                            stages: stages.clone(),
+                                            choice,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
                             #[cfg(windows)]
                             if worktree
                                 && file.code == 'U'
                                 && !file.is_gitlink()
+                                && missing_conflict.is_none()
+                                && !crate::diff::is_workbook(&file.path)
                                 && ui.button("在记事本打开工作树文件").clicked()
                             {
                                 open = Some(file.path.clone());
                                 ui.close_menu();
                             }
                             if worktree
-                                && let Some(action) =
-                                    file_write_menu(ui, &targets(), Some(file), can_update_index)
+                                && let Some(action) = file_write_menu(
+                                    ui,
+                                    &targets(),
+                                    Some(file),
+                                    can_update_index,
+                                    status,
+                                )
                             {
                                 command = Some(action);
                             }
@@ -2040,13 +2220,22 @@ impl FileRows<'_> {
                             }
                         });
                         if let Some(action) = command {
-                            operation = action.operation(&targets());
+                            operation = action.operation(&targets(), status);
                         }
                         let mut tooltip = if let Some(old) = &file.old_path {
                             format!("{old}  →  {}", file.path)
                         } else {
                             file.path.clone()
                         };
+                        if missing_conflict.is_some() {
+                            tooltip.push_str("\n工作树已删除，冲突未解决");
+                        } else if worktree_deleted {
+                            tooltip.push_str("\n工作树已删除");
+                        } else if file.code == 'U' {
+                            tooltip.push_str("\n冲突未解决");
+                        } else if area == Area::Staged {
+                            tooltip.push_str("\n已暂存");
+                        }
                         tooltip.push_str(&format!("\n{MULTI_SELECT_MODIFIER} + 单击切换选择"));
                         if can_extend {
                             tooltip.push_str(&format!(
@@ -2075,6 +2264,7 @@ impl FileRows<'_> {
             chosen,
             external,
             operation,
+            merge_workbook,
             #[cfg(windows)]
             open,
         }
@@ -2221,16 +2411,16 @@ mod tests {
         let targets: Vec<_> = key.descendants(&listing.files).collect();
         assert!(targets.iter().all(|file| file.area == Area::Staged));
         assert!(
-            matches!(FileCommand::ToggleStage.operation(&targets), Some(Operation::Unstage(paths)) if paths == ["old/name.txt", "src/ui/name.txt", "src/ui/nested/menu.txt"])
+            matches!(FileCommand::ToggleStage.operation(&targets, None), Some(Operation::Unstage(paths)) if paths == ["old/name.txt", "src/ui/name.txt", "src/ui/nested/menu.txt"])
         );
-        assert!(FileCommand::Discard.operation(&targets).is_none());
+        assert!(FileCommand::Discard.operation(&targets, None).is_none());
         let history = change("src/ui/history.txt", Area::Commit);
         for command in [
             FileCommand::ToggleStage,
             FileCommand::Discard,
-            FileCommand::Delete,
+            FileCommand::Delete(DeleteMode::Trash),
         ] {
-            assert!(command.operation(&[&history]).is_none());
+            assert!(command.operation(&[&history], None).is_none());
         }
     }
 

@@ -417,6 +417,7 @@ pub(crate) struct TrackingDialog {
 }
 
 pub(crate) enum Dialog {
+    WorkbookMerge(Box<crate::ui_dialogs::WorkbookMergeDialog>),
     ResetCommit {
         root: PathBuf,
         commit: Box<Commit>,
@@ -714,6 +715,26 @@ impl Desk {
         self.status_message = message.into();
         self.status_is_error = error;
         self.status_from_operation = false;
+    }
+
+    pub(crate) fn open_workbook_merge(
+        &mut self,
+        ctx: &egui::Context,
+        root: PathBuf,
+        path: String,
+        stages: git::ConflictStages,
+    ) {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.dialog = Some(Dialog::WorkbookMerge(Box::new(
+            crate::ui_dialogs::WorkbookMergeDialog::new(root.clone(), path.clone(), receive),
+        )));
+        let repaint = ctx.clone();
+        self.tasks.read(Box::new(move || {
+            let result = readable(crate::workbook_merge::Merge::open(&root, path, stages))
+                .map(std::sync::Arc::new);
+            let _ = send.send(result);
+            repaint.request_repaint();
+        }));
     }
 
     fn tell_operation(&mut self, path: &Path, message: impl Into<String>, error: bool) {
@@ -2075,11 +2096,8 @@ impl Desk {
     pub fn choose_file(&mut self, ctx: &egui::Context, file: Change) {
         self.browser.select_first = false;
         self.force_text = false;
-        let head = self
-            .state()
-            .and_then(|state| state.status.as_ref())
-            .and_then(|status| status.head.as_deref());
-        let pair = git::compare(&file, self.details.as_ref(), head);
+        let status = self.state().and_then(|state| state.status.as_ref());
+        let pair = git::compare_status(&file, self.details.as_ref(), status);
         self.file = Some(file);
         self.comparison = Some(pair);
         self.request_diff(ctx);
@@ -2110,7 +2128,18 @@ impl Desk {
                 })
             });
         match next {
-            Some(next) if moved_to.is_some() || head_changed || next != file => {
+            Some(next)
+                if moved_to.is_some()
+                    || head_changed
+                    || next != file
+                    || next.code == 'U'
+                        && self.comparison.as_ref()
+                            != Some(&git::compare_status(
+                                next,
+                                self.details.as_ref(),
+                                state.status.as_ref(),
+                            )) =>
+            {
                 self.choose_file(ctx, next.clone());
             }
             None if file.browse_only() => {} // The full catalog confirms these paths after status refresh.
@@ -2338,6 +2367,17 @@ impl Desk {
         self.browser.invalidate();
         state.rebase_message = None;
         self.operations.remove(path);
+        if matches!(&operation, Operation::SaveWorkbookConflict(_))
+            && let Some(Dialog::WorkbookMerge(dialog)) = &mut self.dialog
+            && dialog.root == path
+        {
+            dialog.saved = Some(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}")),
+            );
+        }
         let active = self.active.as_deref() == Some(path);
         match result {
             Ok((message, after)) => {
@@ -2379,6 +2419,20 @@ impl Desk {
                 state.invalidate_operation_reads(request, state.operation.pending);
                 if let Some(destination) = moved {
                     self.reconcile_worktree_file(ctx, Some(destination), false);
+                }
+                if active
+                    && matches!(self.selection, Selection::Worktree)
+                    && self.file.as_ref().is_some_and(|file| match &operation {
+                        Operation::ResolveConflict {
+                            path,
+                            choice: git::ConflictChoice::Recreate,
+                            ..
+                        } => file.path == *path,
+                        Operation::SaveWorkbookConflict(save) => file.path == save.path(),
+                        _ => false,
+                    })
+                {
+                    self.request_diff(ctx);
                 }
                 let message = if message.is_empty() {
                     "Git 操作已完成".into()
@@ -3381,6 +3435,7 @@ mod tests {
         let status = || Status {
             head: Some("a".repeat(40)),
             files: vec![],
+            conflicts: Default::default(),
         };
         let mut repository = Repository {
             status: Some(status()),

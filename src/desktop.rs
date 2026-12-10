@@ -38,9 +38,10 @@ pub(crate) fn move_to_trash(paths: &[PathBuf]) -> anyhow::Result<()> {
                 CoUninitialize,
             },
             UI::Shell::{
-                FOF_NO_CONNECTED_ELEMENTS, FOF_NOERRORUI, FOF_NORECURSION, FOF_SILENT,
-                FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
-                IFileOperation, IShellItem, SHCreateItemFromParsingName,
+                FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+                FOF_NORECURSION, FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD,
+                FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IShellItem,
+                SHCreateItemFromParsingName,
             },
         },
         core::PCWSTR,
@@ -54,13 +55,18 @@ pub(crate) fn move_to_trash(paths: &[PathBuf]) -> anyhow::Result<()> {
                 FOFX_RECYCLEONDELETE
                     | FOFX_ADDUNDORECORD
                     | FOFX_EARLYFAILURE
+                    | FOF_ALLOWUNDO
+                    | FOF_NOCONFIRMATION
+                    | FOF_WANTNUKEWARNING
                     | FOF_NO_CONNECTED_ELEMENTS
                     | FOF_NOERRORUI
                     | FOF_NORECURSION
                     | FOF_SILENT,
             )?;
             for path in paths {
-                let name = path
+                let absolute = std::path::absolute(path)?;
+                let native: PathBuf = absolute.components().collect();
+                let name = native
                     .as_os_str()
                     .encode_wide()
                     .chain([0])

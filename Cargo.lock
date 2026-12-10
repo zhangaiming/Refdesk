@@ -2207,6 +2207,7 @@ dependencies = [
  "regex-automata",
  "rfd",
  "ring",
+ "roxmltree",
  "semver",
  "serde",
  "serde_json",
@@ -2223,6 +2224,7 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "winreg",
+ "zip",
 ]
 
 [[package]]

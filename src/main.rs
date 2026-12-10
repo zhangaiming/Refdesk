@@ -42,6 +42,7 @@ mod updater;
 mod window_chrome;
 #[cfg(windows)]
 mod window_job;
+mod workbook_merge;
 #[cfg(windows)]
 mod workbook_worker;
 
