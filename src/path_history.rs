@@ -329,8 +329,6 @@ impl Desk {
                                         options: files.options,
                                         query: &files.query,
                                         folder: &files.folder,
-                                        chat_target: &mut self.file_chat_target,
-                                        chat_pending: &mut self.file_chat_pending,
                                         worktree: false,
                                         status: None,
                                         can_update_index: false,

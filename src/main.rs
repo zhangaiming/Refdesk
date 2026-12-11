@@ -5,7 +5,6 @@
 
 mod app;
 mod builtin_diff;
-mod chat_draft;
 mod command_history;
 mod desktop;
 mod desktop_apps;

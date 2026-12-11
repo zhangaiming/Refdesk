@@ -163,9 +163,6 @@ pub(super) struct Interaction {
     pub dragging: bool,
     pub find: Find,
     find_new: bool,
-    chat_target: Option<crate::chat_draft::Target>,
-    chat_pending: Option<std::sync::mpsc::Receiver<bool>>,
-    chat_message: Option<&'static str>,
 }
 impl Interaction {
     pub fn toolbar(&mut self, ui: &mut egui::Ui, contents: &Contents<'_>) -> Option<usize> {
@@ -205,22 +202,6 @@ impl Interaction {
                     || (field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
                 {
                     self.find.side = None;
-                }
-            });
-        }
-        if let Some(done) = self.chat_pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.chat_pending = None;
-            self.chat_message = Some(if done {
-                "已粘贴到当前 ChatGPT 草稿"
-            } else {
-                "无法定位 ChatGPT 输入框。请打开目标对话后重试。"
-            });
-        }
-        if let Some(message) = self.chat_message {
-            ui.horizontal(|ui| {
-                ui.label(message);
-                if ui.small_button("关闭").clicked() {
-                    self.chat_message = None;
                 }
             });
         }
@@ -265,7 +246,6 @@ impl Interaction {
                     end: char_at(pos),
                 });
                 self.dragging = true;
-                self.chat_message = None;
                 response.request_focus();
             }
             let pos = pos2(
@@ -310,9 +290,6 @@ impl Interaction {
         {
             open_line = true;
         }
-        if response.secondary_clicked() {
-            self.chat_target = crate::chat_draft::current();
-        }
         let selected = self
             .selection
             .filter(|s| s.side == column && s.start != s.end);
@@ -331,14 +308,8 @@ impl Interaction {
                 ui.ctx().copy_text(contents.selected(sel));
                 ui.close_menu();
             }
-            if let Some(target) = self.chat_target
-                && let Some(pair) = location
-                && ui
-                    .add_enabled(
-                        self.chat_pending.is_none(),
-                        egui::Button::new("询问 ChatGPT"),
-                    )
-                    .clicked()
+            if let Some(pair) = location
+                && ui.button("复制行号和内容").clicked()
             {
                 let (first, last, text) = if let Some(sel) = selected {
                     let (a, b) = sel.ordered();
@@ -354,9 +325,8 @@ impl Interaction {
                     Column::Left => (&pair.left_path, &pair.left),
                     Column::Right => (&pair.right_path, &pair.right),
                 };
-                let draft = chat_excerpt(path, version, first, last, &text);
-                self.chat_message = None;
-                self.chat_pending = Some(target.paste(draft, ui.ctx().clone()));
+                ui.ctx()
+                    .copy_text(line_excerpt(path, version, first, last, &text));
                 ui.close_menu();
             }
             if ui.button("复制全部").clicked() {
@@ -384,12 +354,12 @@ impl Interaction {
     }
 }
 
-fn chat_excerpt(path: &str, version: &Version, first: usize, last: usize, text: &str) -> String {
+fn line_excerpt(path: &str, version: &Version, first: usize, last: usize, text: &str) -> String {
     let mut header = format!("{path}:{first}");
     if first != last {
         header.push_str(&format!("-{last}"));
     }
-    if let Some(label) = crate::chat_draft::version_label(version) {
+    if let Some(label) = version.context_label() {
         header.push_str(&format!("\n版本：{label}"));
     }
     let extension = std::path::Path::new(path)
@@ -417,10 +387,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_excerpt_labels_only_non_worktree_sources() {
+    fn line_excerpt_labels_only_non_worktree_sources() {
         for version in [Version::Worktree, Version::ConflictWorktree] {
             assert_eq!(
-                chat_excerpt("src/A.cs", &version, 4, 4, "void F();"),
+                line_excerpt("src/A.cs", &version, 4, 4, "void F();"),
                 "src/A.cs:4\n\n```csharp\nvoid F();\n```"
             );
         }
@@ -431,7 +401,7 @@ mod tests {
             (Version::Commit("abc".into()), "abc"),
         ] {
             assert_eq!(
-                chat_excerpt("a.md", &version, 4, 8, "```"),
+                line_excerpt("a.md", &version, 4, 8, "```"),
                 format!("a.md:4-8\n版本：{label}\n\n````markdown\n```\n````")
             );
         }

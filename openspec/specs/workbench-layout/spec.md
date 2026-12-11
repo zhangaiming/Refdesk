@@ -90,7 +90,7 @@ The workbench SHALL display recent Git commands and their results in an output p
 
 #### Scenario: 在历史版本中打开目录菜单
 - **WHEN** 用户右键历史版本文件树的目录
-- **THEN** 可使用目录浏览操作，以及 ChatGPT 桌面窗口可用时的批量路径草稿。工作树写操作仅在工作树视图提供。
+- **THEN** 可使用目录浏览操作，也可通过「复制行号和内容」批量复制带版本的文件路径。工作树写操作仅在工作树视图提供。
 
 ### Requirement: 即时折叠文件视图
 

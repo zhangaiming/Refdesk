@@ -361,6 +361,21 @@ mod tests {
     fn check_diff_copy(scroll: bool) {
         use egui::{Event, OutputCommand, PointerButton};
         let ctx = egui::Context::default();
+        ctx.set_visuals(if scroll {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+        use crate::git::{Compare, Version};
+        let pair = Compare {
+            left: Version::Index,
+            right: Version::Worktree,
+            base: Version::Index,
+            left_path: "old.rs".into(),
+            right_path: "new.rs".into(),
+            left_gitlink: false,
+            right_gitlink: false,
+        };
         let mut view = TextView::default();
         let prefix = "long ".repeat(if scroll { 80 } else { 0 });
         let label = format!("{prefix}abcdef");
@@ -381,7 +396,7 @@ mod tests {
                             None,
                             &mut Panel {
                                 changes_only: &mut compact,
-                                location: None,
+                                location: Some(&pair),
                                 full_value: &mut None,
                                 raw_button: None,
                                 toggle_raw: false,
@@ -464,19 +479,34 @@ mod tests {
         frame(vec![button(start, PointerButton::Primary, true)]);
         frame(vec![Event::PointerMoved(end)]);
         frame(vec![button(end, PointerButton::Primary, false)]);
-        frame(vec![button(end, PointerButton::Secondary, true)]);
-        frame(vec![button(end, PointerButton::Secondary, false)]);
-        let menu = frame(vec![]);
-        let copy = position(&menu, "复制", 1);
-        frame(vec![Event::PointerMoved(copy)]);
-        frame(vec![button(copy, PointerButton::Primary, true)]);
-        let out = frame(vec![button(copy, PointerButton::Primary, false)]);
-        assert!(
-            out.platform_output
-                .commands
-                .iter()
-                .any(|cmd| matches!(cmd,OutputCommand::CopyText(text) if text==expected))
-        );
+        let right_row = pos2(600., position(&output, "uvwxyz", 3).y);
+        let range = if scroll { "1" } else { "1-2" };
+        let excerpt = format!("old.rs:{range}\n版本：暂存区\n\n```rust\n{expected}\n```");
+        for (at, action, expected) in [
+            (end, "复制", expected),
+            (end, "复制行号和内容", excerpt.as_str()),
+            (
+                right_row,
+                "复制行号和内容",
+                "new.rs:2\n\n```rust\nuvwxyz\n```",
+            ),
+        ] {
+            frame(vec![Event::PointerMoved(at)]);
+            frame(vec![button(at, PointerButton::Secondary, true)]);
+            frame(vec![button(at, PointerButton::Secondary, false)]);
+            let menu = frame(vec![]);
+            let copy = position(&menu, action, 1);
+            frame(vec![Event::PointerMoved(copy)]);
+            frame(vec![button(copy, PointerButton::Primary, true)]);
+            let out = frame(vec![button(copy, PointerButton::Primary, false)]);
+            assert!(
+                out.platform_output
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if text == expected)),
+                "{action} should copy {expected:?}"
+            );
+        }
     }
 
     #[test]

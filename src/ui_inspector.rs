@@ -473,7 +473,7 @@ fn select_file_rows<'a>(
         .collect();
 }
 
-fn file_chat_paths(
+fn file_context_paths(
     files: &[Change],
     clicked: &Change,
     selection: &FileSelection,
@@ -482,9 +482,9 @@ fn file_chat_paths(
 ) -> String {
     let batch = selection.area == Some(clicked.area) && selection.paths.contains(&clicked.path);
     if !batch {
-        return chat_path_lines(std::iter::once(clicked), details, head);
+        return versioned_paths(std::iter::once(clicked), details, head);
     }
-    chat_path_lines(
+    versioned_paths(
         files
             .iter()
             .filter(|file| file.area == clicked.area && selection.paths.contains(&file.path)),
@@ -493,7 +493,7 @@ fn file_chat_paths(
     )
 }
 
-fn chat_path_lines<'a>(
+fn versioned_paths<'a>(
     files: impl Iterator<Item = &'a Change>,
     details: Option<&crate::git::Details>,
     head: Option<&str>,
@@ -506,7 +506,7 @@ fn chat_path_lines<'a>(
             } else {
                 (pair.right_path, pair.right)
             };
-            match crate::chat_draft::version_label(&version) {
+            match version.context_label() {
                 Some(label) => format!("{path}（版本：{label}）"),
                 None => path,
             }
@@ -1022,8 +1022,6 @@ impl Desk {
             options: self.browser.options,
             query: &self.file_query,
             folder: &self.browser.folder,
-            chat_target: &mut self.file_chat_target,
-            chat_pending: &mut self.file_chat_pending,
             worktree,
             status: state.and_then(|state| state.status.as_ref()),
             can_update_index: self
@@ -1339,8 +1337,6 @@ pub(crate) struct FileRows<'a> {
     pub options: crate::file_browser::Options,
     pub query: &'a str,
     pub folder: &'a str,
-    pub chat_target: &'a mut Option<crate::chat_draft::Target>,
-    pub chat_pending: &'a mut Option<std::sync::mpsc::Receiver<bool>>,
     pub worktree: bool,
     pub status: Option<&'a crate::git::Status>,
     pub can_update_index: bool,
@@ -1540,8 +1536,6 @@ impl FileRows<'_> {
             options,
             query,
             folder,
-            chat_target,
-            chat_pending,
             worktree,
             can_update_index,
             status,
@@ -1784,23 +1778,14 @@ impl FileRows<'_> {
                                     (right - x).max(0.0),
                                 );
                                 paint_baseline(painter, x, baseline, label, colors.text);
-                                if response.secondary_clicked() {
-                                    *chat_target = crate::chat_draft::current();
-                                }
                                 response.on_hover_text(&key.path).context_menu(|ui| {
                                     directory_menu.show(ui, &key.path);
                                     let targets: Vec<_> = key.descendants(files).collect();
-                                    if let Some(target) = *chat_target
-                                        && ui
-                                            .add_enabled(
-                                                chat_pending.is_none(),
-                                                egui::Button::new("询问ChatGPT"),
-                                            )
-                                            .clicked()
-                                    {
-                                        *chat_pending = Some(target.paste(
-                                            chat_path_lines(targets.iter().copied(), details, head),
-                                            ctx.clone(),
+                                    if ui.button("复制行号和内容").clicked() {
+                                        ctx.copy_text(versioned_paths(
+                                            targets.iter().copied(),
+                                            details,
+                                            head,
                                         ));
                                         ui.close_menu();
                                     }
@@ -2005,9 +1990,6 @@ impl FileRows<'_> {
                             ctx.request_repaint();
                         }
                         remember_file_focus(&ctx, &response);
-                        if response.secondary_clicked() {
-                            *chat_target = crate::chat_draft::current();
-                        }
                         let batch = is_selected && selection.paths.len() > 1;
                         let targets = || {
                             let candidates = if batch {
@@ -2122,16 +2104,10 @@ impl FileRows<'_> {
                                     directory_menu.show(ui, directory);
                                 });
                             }
-                            if let Some(target) = *chat_target
-                                && ui
-                                    .add_enabled(
-                                        chat_pending.is_none(),
-                                        egui::Button::new("询问ChatGPT"),
-                                    )
-                                    .clicked()
-                            {
-                                let draft = file_chat_paths(files, file, selection, details, head);
-                                *chat_pending = Some(target.paste(draft, ctx.clone()));
+                            if ui.button("复制行号和内容").clicked() {
+                                ctx.copy_text(file_context_paths(
+                                    files, file, selection, details, head,
+                                ));
                                 ui.close_menu();
                             }
                             if ui.button("复制路径").clicked() {
@@ -2519,7 +2495,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_paths_use_clicked_selection_and_existing_file_revision() {
+    fn context_paths_use_clicked_selection_and_existing_file_revision() {
         use crate::git::{Details, Version};
         let files = [
             change("a.json", Area::Unstaged),
@@ -2532,11 +2508,11 @@ mod tests {
             anchor: None,
         };
         assert_eq!(
-            file_chat_paths(&files, &files[1], &selection, None, None),
+            file_context_paths(&files, &files[1], &selection, None, None),
             "a.json\nb.json"
         );
         assert_eq!(
-            file_chat_paths(&files, &files[2], &selection, None, None),
+            file_context_paths(&files, &files[2], &selection, None, None),
             "a.json（版本：暂存区）"
         );
         let details = Details {
@@ -2551,12 +2527,12 @@ mod tests {
         };
         let mut historical = change("new/path", Area::Commit);
         assert_eq!(
-            file_chat_paths(&[], &historical, &selection, Some(&details), None),
+            file_context_paths(&[], &historical, &selection, Some(&details), None),
             "new/path（版本：revision）"
         );
         historical.code = 'D';
         assert_eq!(
-            file_chat_paths(&[], &historical, &selection, Some(&details), None),
+            file_context_paths(&[], &historical, &selection, Some(&details), None),
             "new/path（版本：parent）"
         );
     }

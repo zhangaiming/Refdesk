@@ -950,6 +950,7 @@ mod tests {
         );
         let preview_pane = std::cell::Cell::new(Pane::Files);
         let menu_center = std::cell::Cell::new(Pos2::ZERO);
+        let copied = std::cell::RefCell::new(String::new());
         let frame = |desk: &mut Desk, events| {
             desk.events(&ctx);
             desk.request_operation_followups(&ctx);
@@ -984,6 +985,11 @@ mod tests {
                     desk.path_log_window(ctx);
                 },
             );
+            for command in &output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    copied.replace(text.clone());
+                }
+            }
             output
                 .shapes
                 .into_iter()
@@ -1073,12 +1079,7 @@ mod tests {
             find(&mut desk, crate::git::DeleteMode::Trash.label(), false);
             find(&mut desk, "永久删除", false);
             find(&mut desk, "打开方式", false);
-            assert_eq!(
-                frame(&mut desk, vec![])
-                    .iter()
-                    .any(|(text, _)| text == "询问ChatGPT"),
-                crate::chat_draft::current().is_some()
-            );
+            let copy_context = find(&mut desk, "复制行号和内容", false);
             let label = format!("用 {} 打开", app.name());
             assert_eq!(
                 frame(&mut desk, vec![])
@@ -1088,6 +1089,9 @@ mod tests {
                     .iter()
                     .any(|item| item.app == app)
             );
+            click(&mut desk, copy_context, PointerButton::Primary);
+            assert_eq!(copied.borrow().as_str(), name);
+            click(&mut desk, row, PointerButton::Secondary);
             let copy = find(&mut desk, "复制路径", false);
             click(&mut desk, copy, PointerButton::Primary);
         }

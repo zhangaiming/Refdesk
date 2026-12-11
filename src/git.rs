@@ -461,6 +461,15 @@ pub enum Version {
 }
 
 impl Version {
+    pub(crate) fn context_label(&self) -> Option<String> {
+        match self {
+            Self::Worktree | Self::ConflictWorktree => None,
+            Self::Head(id) => Some(format!("HEAD ({id})")),
+            Self::Commit(id) => Some(id.clone()),
+            other => Some(other.title().to_owned()),
+        }
+    }
+
     pub fn title(&self) -> &str {
         match self {
             Self::Empty => "∅",
