@@ -62,7 +62,64 @@ enum Event {
     Operation(PathBuf, u64, Operation, Result<(String, AfterSuccess)>),
     OperationReadback(PathBuf, u64, Result<Option<ConfirmedChange>>),
     RebaseMessage(PathBuf, u64, git::RebaseMessageRequest),
-    External(Outcome<TempDir>),
+    FilesOpened(PathBuf, OpenResult),
+}
+
+pub(crate) enum FileOpen {
+    Default(PathBuf),
+    App(&'static crate::desktop_apps::Installed, PathBuf),
+    Folder(PathBuf, Vec<PathBuf>),
+    Compare(Box<(Tool, Compare)>),
+}
+
+#[derive(Default)]
+struct OpenResult {
+    dirs: Vec<TempDir>,
+    failures: usize,
+    first_error: Option<String>,
+    failed_stage: &'static str,
+}
+
+impl OpenResult {
+    fn run(root: &Path, jobs: Vec<FileOpen>) -> Self {
+        let mut result = Self::default();
+        for job in jobs {
+            let mut stage = "prepare";
+            let (path, outcome): (&Path, Result<()>) = match &job {
+                FileOpen::Default(path) => (path, crate::desktop::Action::Open.run(path)),
+                FileOpen::App(app, path) => (path, app.launch(path)),
+                FileOpen::Folder(folder, files) => {
+                    (folder, crate::desktop::Action::Reveal(files).run(folder))
+                }
+                FileOpen::Compare(comparison) => {
+                    let (tool, pair) = comparison.as_ref();
+                    let started = (|| -> Result<()> {
+                        let launch = settings::prepare_external(root, pair, tool)?;
+                        stage = "launch";
+                        let mut dir = Some(launch.dir);
+                        for invocation in &launch.commands {
+                            let mut process = settings::start_external(root, invocation)?;
+                            // A detached GUI may still need its snapshots after the process exits.
+                            result.dirs.extend(dir.take());
+                            std::thread::spawn(move || {
+                                let _ = process.wait();
+                            });
+                        }
+                        Ok(())
+                    })();
+                    (Path::new(&pair.right_path), started)
+                }
+            };
+            if let Err(error) = outcome {
+                result.failures += 1;
+                if result.first_error.is_none() {
+                    result.failed_stage = stage;
+                    result.first_error = Some(format!("无法打开 {}：{error:#}", path.display()));
+                }
+            }
+        }
+        result
+    }
 }
 
 #[derive(Default)]
@@ -417,6 +474,10 @@ pub(crate) struct TrackingDialog {
 }
 
 pub(crate) enum Dialog {
+    OpenFiles {
+        root: PathBuf,
+        jobs: Vec<FileOpen>,
+    },
     WorkbookMerge(Box<crate::ui_dialogs::WorkbookMergeDialog>),
     ResetCommit {
         root: PathBuf,
@@ -2592,48 +2653,49 @@ impl Desk {
 
     pub fn external(&mut self, ctx: &egui::Context, tool: Tool) {
         if let Some(pair) = self.comparison.clone() {
-            self.external_pair(ctx, tool, pair);
+            self.open_files(ctx, vec![FileOpen::Compare(Box::new((tool, pair)))]);
         }
     }
 
-    pub(crate) fn external_pair(&mut self, ctx: &egui::Context, tool: Tool, pair: Compare) {
-        let Some(root) = self.active.clone() else {
+    pub(crate) fn open_files(&mut self, ctx: &egui::Context, jobs: Vec<FileOpen>) {
+        let Some(root) = self.active.clone().filter(|_| !jobs.is_empty()) else {
             return;
         };
+        if jobs.len() > 10 {
+            self.dialog = Some(Dialog::OpenFiles { root, jobs });
+        } else {
+            self.launch_files(ctx, root, jobs);
+        }
+    }
+
+    pub(crate) fn launch_files(&mut self, ctx: &egui::Context, root: PathBuf, jobs: Vec<FileOpen>) {
         let request = self.next();
         let worktree = logging::worktree_id(&root);
         let queued = Instant::now();
-        self.tell(format!("正在准备 {} 的两个版本…", tool.name), false);
+        let external = matches!(jobs.first(), Some(FileOpen::Compare(_)));
+        if let [FileOpen::Compare(comparison)] = jobs.as_slice() {
+            self.tell(format!("正在准备 {} 的两个版本…", comparison.0.name), false);
+        } else if jobs.len() > 1 {
+            self.tell(format!("正在打开 {} 项…", jobs.len()), false);
+        }
         self.submit(ctx, Work::Read, move || {
             let started = Instant::now();
-            let mut stage = "prepare";
-            let result = (|| {
-                let launch = settings::prepare_external(&root, &pair, &tool)?;
-                stage = "launch";
-                for invocation in &launch.commands {
-                    let mut process = settings::start_external(&root, invocation)?;
-                    // Reap tools independently. A detached GUI may read its snapshot later.
-                    std::thread::spawn(move || {
-                        let _ = process.wait();
-                    });
-                }
-                Ok(launch.dir)
-            })();
+            let result = OpenResult::run(&root, jobs);
             let queue_ms = logging::millis(started.duration_since(queued));
             let run_ms = logging::millis(started.elapsed());
-            if result.is_ok() {
+            if external && result.failures == 0 {
                 tracing::debug!(worktree, request, queue_ms, run_ms, "external_diff_started");
-            } else {
+            } else if external {
                 tracing::warn!(
                     worktree,
                     request,
-                    stage,
+                    stage = result.failed_stage,
                     queue_ms,
                     run_ms,
                     "external_diff_failed"
                 );
             }
-            Event::External(readable(result))
+            Event::FilesOpened(root, result)
         });
     }
 
@@ -3041,13 +3103,20 @@ impl Desk {
                     }
                     self.finish_operation_readback(ctx, &path, request, result);
                 }
-                Event::External(result) => match result {
-                    Ok(dir) => {
-                        self.external_dirs.push(dir);
-                        self.tell("外部 diff 工具已启动", false);
+                Event::FilesOpened(root, result) => {
+                    let external = !result.dirs.is_empty();
+                    self.external_dirs.extend(result.dirs);
+                    if self.active.as_ref() != Some(&root) {
+                        continue;
                     }
-                    Err(error) => self.tell(error, true),
-                },
+                    if let Some(error) = result.first_error {
+                        self.tell(format!("{} 项失败。{error}", result.failures), true);
+                    } else if external {
+                        self.tell("外部 diff 工具已启动", false);
+                    } else {
+                        self.tell("已发送打开请求", false);
+                    }
+                }
             }
         }
     }
@@ -3260,6 +3329,51 @@ fn same_path(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_batch_keeps_independent_snapshots_after_one_file_disappears() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().join("含 空格");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("first.txt"), "first")?;
+        std::fs::write(root.join("second.txt"), "second")?;
+        // Use the test harness with two non-matching filters as a harmless external tool.
+        let tool = Tool {
+            command: std::env::current_exe()?.to_string_lossy().into_owned(),
+            arguments: "--exact ${leftFile} ${rightFile}".into(),
+            ..Default::default()
+        };
+        let jobs = ["first.txt", "missing.txt", "second.txt"]
+            .into_iter()
+            .map(|path| {
+                let file = Change {
+                    path: path.into(),
+                    code: '?',
+                    area: Area::Unstaged,
+                    old_path: None,
+                    left_gitlink: false,
+                    right_gitlink: false,
+                };
+                FileOpen::Compare(Box::new((
+                    tool.clone(),
+                    git::compare_status(&file, None, None),
+                )))
+            })
+            .collect();
+        let result = OpenResult::run(&root, jobs);
+        assert_eq!(result.failures, 1);
+        assert_eq!(result.failed_stage, "prepare");
+        assert!(result.first_error.unwrap().contains("missing.txt"));
+        assert_eq!(result.dirs.len(), 2);
+        for (dir, expected) in result.dirs.iter().zip(["first", "second"]) {
+            assert_eq!(std::fs::read(dir.path().join("left.txt"))?, b"");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("right.txt"))?,
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn commit_range_keeps_the_original_endpoint_until_the_snapshot_changes() {

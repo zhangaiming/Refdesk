@@ -44,24 +44,24 @@ impl Default for Tool {
 }
 
 impl Tool {
-    pub fn matches(&self, path: &str) -> bool {
-        let basename = Path::new(path)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or(path);
-        self.pattern
+    fn matcher(&self) -> impl Fn(&str) -> bool + use<> {
+        let patterns: Vec<_> = self
+            .pattern
             .split([',', ';'])
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .any(|part| {
-                GlobBuilder::new(part)
-                    .case_insensitive(true)
-                    .build()
-                    .is_ok_and(|glob| {
-                        let matcher = glob.compile_matcher();
-                        matcher.is_match(path) || matcher.is_match(basename)
-                    })
-            })
+            .filter_map(|part| GlobBuilder::new(part).case_insensitive(true).build().ok())
+            .map(|glob| glob.compile_matcher())
+            .collect();
+        move |path| {
+            let basename = Path::new(path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(path);
+            patterns
+                .iter()
+                .any(|matcher| matcher.is_match(path) || matcher.is_match(basename))
+        }
     }
 }
 
@@ -160,10 +160,21 @@ impl Settings {
     }
 
     pub fn matching_tool(&self, path: &str) -> Option<&Tool> {
-        self.tools
-            .iter()
-            .find(|tool| tool.matches(path))
-            .filter(|tool| tool.mode != ToolMode::BuiltIn && !tool.command.trim().is_empty())
+        self.tool_matcher()(path)
+    }
+
+    pub(crate) fn tool_matcher<'a>(&'a self) -> impl FnMut(&str) -> Option<&'a Tool> {
+        // Compile each rule at most once when matching a selection.
+        let mut rules: Vec<_> = self.tools.iter().map(|tool| (tool, None)).collect();
+        move |path| {
+            for (tool, cached) in &mut rules {
+                if cached.get_or_insert_with(|| tool.matcher())(path) {
+                    return (tool.mode != ToolMode::BuiltIn && !tool.command.trim().is_empty())
+                        .then_some(*tool);
+                }
+            }
+            None
+        }
     }
 
     pub fn import_tools(&mut self, path: &Path) -> Result<usize> {
@@ -540,5 +551,9 @@ mod tests {
         };
         assert!(settings.matching_tool("Assets/My Data.XLSX").is_none());
         assert!(settings.matching_tool("Assets/My Data.txt").is_some());
+        let mut matcher = settings.tool_matcher();
+        assert_eq!(matcher("first.txt"), Some(&settings.tools[1]));
+        assert_eq!(matcher("sheet.xlsx"), None);
+        assert_eq!(matcher("second.csv"), Some(&settings.tools[1]));
     }
 }

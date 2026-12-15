@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "macos"))]
 use anyhow::Context;
 use std::{
     path::{Path, PathBuf},
@@ -229,14 +230,11 @@ impl Installed {
 
     fn command(&self, path: &Path) -> anyhow::Result<Command> {
         let path = std::path::absolute(path)?;
-        let target = if self.app.is_terminal() {
-            path.parent()
-                .filter(|p| p.is_dir())
-                .context("文件所在目录不存在")?
+        if self.app.is_terminal() {
+            anyhow::ensure!(path.is_dir(), "文件所在目录不存在");
         } else {
             anyhow::ensure!(path.is_file(), "工作树中没有此文件");
-            &path
-        };
+        }
         #[cfg(target_os = "macos")]
         let mut command = {
             let mut c = Command::new("/usr/bin/open");
@@ -258,13 +256,13 @@ impl Installed {
             }
             App::GitBash => {
                 let mut argument = std::ffi::OsString::from("--cd=");
-                argument.push(target);
+                argument.push(&path);
                 command.arg(argument);
             }
             _ => {}
         }
         if self.app != App::GitBash {
-            command.arg(target);
+            command.arg(&path);
         }
         Ok(command)
     }
@@ -296,6 +294,20 @@ mod tests {
         };
         let command = app.command(&path)?;
         assert_eq!(command.get_args().last(), Some(path.as_os_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_receives_the_selected_parent_directory_itself() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("项目 docs");
+        std::fs::create_dir(&folder)?;
+        let terminal = Installed {
+            app: App::Terminal,
+            program: "terminal".into(),
+        };
+        let command = terminal.command(&folder)?;
+        assert_eq!(command.get_args().last(), Some(folder.as_os_str()));
         Ok(())
     }
 }

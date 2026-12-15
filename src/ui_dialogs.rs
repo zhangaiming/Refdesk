@@ -618,6 +618,7 @@ impl Desk {
         let colors = theme::palette(ctx);
         if let Some(mut dialog) = self.dialog.take() {
             let title = match &dialog {
+                Dialog::OpenFiles { .. } => "批量打开",
                 Dialog::WorkbookMerge(_) => "合并 Luban 工作簿",
                 Dialog::NewBranch {
                     remote: Some(_), ..
@@ -649,6 +650,12 @@ impl Desk {
                 let closed = dialog_title(ui, title, self.focused);
                 let finished = dialog_body()
                     .show(ui, |ui| match &mut dialog {
+                        Dialog::OpenFiles { root, jobs } => {
+                            ui.label(format!("即将打开 {} 项，可能会同时启动多个窗口。继续吗？", jobs.len()));
+                            confirmation_buttons(ui, "打开", true, false, opening, || {
+                                self.launch_files(ctx, root.clone(), std::mem::take(jobs));
+                            })
+                        }
                         Dialog::WorkbookMerge(merge) => merge.show(self, ui, opening),
                         Dialog::NewBranch { root, name, remote } => {
                             if let Some(reference) = remote.as_deref() {

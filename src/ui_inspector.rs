@@ -1,4 +1,4 @@
-use crate::app::{Desk, Dialog, FileSelection, Selection};
+use crate::app::{Desk, Dialog, FileOpen, FileSelection, Selection};
 use crate::desktop::TRASH_NAME;
 use crate::file_browser::DirectoryMenu;
 use crate::git::{Area, Change, ConflictChoice, ConflictStages, DeleteMode, Operation};
@@ -473,24 +473,62 @@ fn select_file_rows<'a>(
         .collect();
 }
 
-fn file_context_paths(
-    files: &[Change],
-    clicked: &Change,
+fn file_targets<'a>(
+    rows: &'a [FileRow],
+    clicked: &'a Change,
     selection: &FileSelection,
+) -> Vec<&'a Change> {
+    if selection.area != Some(clicked.area)
+        || selection.paths.len() <= 1
+        || !selection.paths.contains(&clicked.path)
+    {
+        return vec![clicked];
+    }
+    selected_files(rows, selection)
+}
+
+fn selected_files<'a>(rows: &'a [FileRow], selection: &FileSelection) -> Vec<&'a Change> {
+    // Include selected rows outside the viewport and inside folded directories.
+    rows.iter()
+        .filter_map(|row| match row {
+            FileRow::File(file, _)
+                if Some(file.area) == selection.area && selection.paths.contains(&file.path) =>
+            {
+                Some(file)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn plain_paths(targets: &[&Change]) -> String {
+    targets
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn copy_paths_menu(
+    ui: &mut egui::Ui,
+    targets: &[&Change],
     details: Option<&crate::git::Details>,
     head: Option<&str>,
-) -> String {
-    let batch = selection.area == Some(clicked.area) && selection.paths.contains(&clicked.path);
-    if !batch {
-        return versioned_paths(std::iter::once(clicked), details, head);
+    shortcut: bool,
+) {
+    if ui.button("复制行号和内容").clicked() {
+        ui.ctx()
+            .copy_text(versioned_paths(targets.iter().copied(), details, head));
+        ui.close_menu();
     }
-    versioned_paths(
-        files
-            .iter()
-            .filter(|file| file.area == clicked.area && selection.paths.contains(&file.path)),
-        details,
-        head,
-    )
+    let mut copy = egui::Button::new("复制路径");
+    if shortcut {
+        copy = copy.shortcut_text(format!("{MULTI_SELECT_MODIFIER}+C"));
+    }
+    if ui.add(copy).clicked() {
+        ui.ctx().copy_text(plain_paths(targets));
+        ui.close_menu();
+    }
 }
 
 fn versioned_paths<'a>(
@@ -1051,12 +1089,10 @@ impl Desk {
     ) {
         let FileActions {
             directory,
-            app_action,
-            desktop_action,
+            launches,
             folder_choice,
             log_path,
             chosen,
-            external,
             operation,
             merge_workbook,
             #[cfg(windows)]
@@ -1069,16 +1105,6 @@ impl Desk {
                 }
                 other => other.run(self, ctx),
             }
-        }
-        if let Some((app, path)) = app_action
-            && let Err(error) = app.launch(&path)
-        {
-            self.tell(format!("无法打开 {}：{error:#}", path.display()), true);
-        }
-        if let Some((action, path)) = desktop_action
-            && let Err(error) = action.run(&path)
-        {
-            self.tell(format!("无法打开 {}：{error}", path.display()), true);
         }
         if let Some(folder) = folder_choice {
             if history {
@@ -1097,23 +1123,14 @@ impl Desk {
             }
         }
         if let Some(file) = chosen {
-            let tool = external
-                .then(|| self.settings.matching_tool(&file.path).cloned())
-                .flatten();
             if history {
                 self.select_path_file(ctx, file);
             } else {
                 self.choose_file(ctx, file);
             }
-            if let Some(tool) = tool {
-                if history {
-                    if let Some(pair) = self.browser.log.as_ref().and_then(|l| l.pair.clone()) {
-                        self.external_pair(ctx, tool, pair);
-                    }
-                } else {
-                    self.external(ctx, tool);
-                }
-            }
+        }
+        if !launches.is_empty() {
+            self.open_files(ctx, launches);
         }
         #[cfg(windows)]
         if let Some(path) = open {
@@ -1311,15 +1328,147 @@ pub(crate) fn file_search_input(ui: &mut egui::Ui, query: &mut String, regex: bo
     response.changed()
 }
 
+fn batch_label(label: &str, eligible: usize, total: usize) -> String {
+    if total <= 1 {
+        label.to_owned()
+    } else if eligible == total {
+        format!("{label} ({eligible})")
+    } else {
+        format!("{label} ({eligible}/{total})")
+    }
+}
+
+fn local_targets(
+    response: &egui::Response,
+    root: &std::path::Path,
+    targets: &[&Change],
+    listing_changed: bool,
+) -> Arc<crate::desktop::LocalTargets> {
+    // Only probe the filesystem once per menu, even when hovering over a submenu.
+    let cache = egui::Id::new("file-menu-local-targets");
+    let key = targets
+        .iter()
+        .fold(response.id, |id, file| id.with(&file.path));
+    if !response.secondary_clicked()
+        && !listing_changed
+        && let Some((cached_key, local)) = response
+            .ctx
+            .data(|data| data.get_temp::<(egui::Id, Arc<crate::desktop::LocalTargets>)>(cache))
+        && cached_key == key
+    {
+        return local;
+    }
+    let local = Arc::new(crate::desktop::LocalTargets::collect(
+        targets.iter().map(|file| root.join(&file.path)),
+    ));
+    response
+        .ctx
+        .data_mut(|data| data.insert_temp(cache, (key, local.clone())));
+    local
+}
+
+fn open_menu(
+    ui: &mut egui::Ui,
+    local: &crate::desktop::LocalTargets,
+    total: usize,
+    launches: &mut Vec<FileOpen>,
+) {
+    use crate::desktop_apps::{Installed, installed, preferred};
+    let file_count = local.files.len();
+    let folder_count = local.folders.len();
+    let folder_label = |label: &str| {
+        if total > 1 {
+            format!("{label} ({folder_count} 个目录)")
+        } else {
+            label.to_owned()
+        }
+    };
+    let open = |ui: &mut egui::Ui,
+                label: &str,
+                app: Option<&'static Installed>,
+                jobs: &mut Vec<FileOpen>| {
+        let terminal = app.is_some_and(|app| app.app.is_terminal());
+        let (enabled, text) = if terminal {
+            (folder_count > 0, folder_label(label))
+        } else {
+            (file_count > 0, batch_label(label, file_count, total))
+        };
+        let response = ui.add_enabled(enabled, egui::Button::new(text));
+        if response.clicked() {
+            match app {
+                Some(app) if terminal => jobs.extend(
+                    local
+                        .folders
+                        .keys()
+                        .cloned()
+                        .map(|path| FileOpen::App(app, path)),
+                ),
+                Some(app) => jobs.extend(
+                    local
+                        .files
+                        .iter()
+                        .cloned()
+                        .map(|path| FileOpen::App(app, path)),
+                ),
+                None => jobs.extend(local.files.iter().cloned().map(FileOpen::Default)),
+            }
+            ui.close_menu();
+        }
+        response
+    };
+    let manager = |ui: &mut egui::Ui, label: &str, jobs: &mut Vec<FileOpen>| {
+        if ui
+            .add_enabled(folder_count > 0, egui::Button::new(folder_label(label)))
+            .on_hover_text("在文件管理器中定位工作树路径")
+            .on_disabled_hover_text("工作树中没有此路径或其父目录")
+            .clicked()
+        {
+            jobs.extend(
+                local
+                    .folders
+                    .iter()
+                    .map(|(dir, files)| FileOpen::Folder(dir.clone(), files.clone())),
+            );
+            ui.close_menu();
+        }
+    };
+    open(ui, "打开", None, launches)
+        .on_hover_text("用默认应用打开工作树中的文件")
+        .on_disabled_hover_text("工作树中没有此文件");
+    let apps = installed();
+    if let Some(kind) = local.files.first().and_then(|path| preferred(path))
+        && let Some(app) = apps.iter().find(|app| app.app == kind)
+        && local
+            .files
+            .iter()
+            .skip(1)
+            .all(|path| preferred(path) == Some(kind))
+    {
+        open(
+            ui,
+            &format!("用 {} 打开", app.app.name()),
+            Some(app),
+            launches,
+        );
+    }
+    ui.menu_button("打开方式", |ui| {
+        for app in apps {
+            open(ui, app.app.name(), Some(app), launches);
+        }
+        ui.separator();
+        open(ui, "默认应用", None, launches);
+        manager(ui, "文件管理器", launches);
+    });
+    manager(ui, "打开文件管理器", launches);
+}
+
 #[derive(Default)]
 pub(crate) struct FileActions {
     pub directory: Option<crate::file_browser::DirectoryAction>,
-    desktop_action: Option<(crate::desktop::Action, std::path::PathBuf)>,
-    app_action: Option<(&'static crate::desktop_apps::Installed, std::path::PathBuf)>,
+    launches: Vec<FileOpen>,
     pub folder_choice: Option<String>,
     log_path: Option<(String, bool)>,
     pub chosen: Option<Change>,
-    external: bool,
     operation: Option<Operation>,
     merge_workbook: Option<(String, ConflictStages)>,
     #[cfg(windows)]
@@ -1402,7 +1551,7 @@ fn file_write_menu(
         pressed
     };
     let deletable = |file: &Change| deletable_row(file, status);
-    if clicked.is_none_or(deletable) {
+    if count > 1 || clicked.is_none_or(deletable) {
         let allowed = targets.iter().copied().all(deletable);
         for (mode, key) in [(DeleteMode::Trash, "D"), (DeleteMode::Permanent, "")] {
             let label = if clicked.is_none() {
@@ -1411,7 +1560,7 @@ fn file_write_menu(
                     DeleteMode::Permanent => format!("永久删除目录内文件 ({count})…"),
                 }
             } else {
-                mode.label().to_owned()
+                batch_label(mode.label(), count, count)
             };
             if button(ui, label, key, allowed) {
                 return Some(FileCommand::Delete(mode));
@@ -1419,7 +1568,7 @@ fn file_write_menu(
         }
     }
     let index_count = targets.iter().filter(|file| !file.browse_only()).count();
-    if index_count > 0 && clicked.is_none_or(|file| !file.browse_only()) {
+    if index_count > 0 {
         let missing = count == 1 && missing_conflict(first, status).is_some();
         let label = match clicked {
             _ if missing => ConflictChoice::StageDeletion.label().into(),
@@ -1435,10 +1584,10 @@ fn file_write_menu(
         }
     }
     let discard_count = targets.iter().filter(|file| file.can_discard()).count();
-    if discard_count > 0 && clicked.is_none_or(Change::can_discard) {
+    if discard_count > 0 {
         let label = if clicked.is_none() {
             format!("丢弃目录内改动 ({discard_count})…")
-        } else if discard_count > 1 {
+        } else if count > 1 {
             format!("丢弃所选改动 ({discard_count})…")
         } else {
             "丢弃改动…".into()
@@ -1549,11 +1698,15 @@ impl FileRows<'_> {
         let files = listing.files.as_slice();
         let mut directory_menu = DirectoryMenu::new(root);
         let mut log_path = None;
-        let mut desktop_action = None;
-        let mut app_action = None;
+        let mut launches = Vec::new();
         let mut folder_choice = None;
         let mut chosen = None;
-        let mut external = false;
+        let external = |file: &Change, tool: &crate::settings::Tool| {
+            FileOpen::Compare(Box::new((
+                tool.clone(),
+                crate::git::compare_status(file, details, status),
+            )))
+        };
         #[cfg(windows)]
         let mut open = None;
         let mut operation = None;
@@ -1781,14 +1934,7 @@ impl FileRows<'_> {
                                 response.on_hover_text(&key.path).context_menu(|ui| {
                                     directory_menu.show(ui, &key.path);
                                     let targets: Vec<_> = key.descendants(files).collect();
-                                    if ui.button("复制行号和内容").clicked() {
-                                        ctx.copy_text(versioned_paths(
-                                            targets.iter().copied(),
-                                            details,
-                                            head,
-                                        ));
-                                        ui.close_menu();
-                                    }
+                                    copy_paths_menu(ui, &targets, details, head, false);
                                     if worktree {
                                         ui.separator();
                                         if let Some(command) = file_write_menu(
@@ -1843,6 +1989,17 @@ impl FileRows<'_> {
                                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
                             }) {
                                 ctx.memory_mut(|m| m.request_focus(search_id));
+                            } else if selection.area == Some(area)
+                                && !selection.paths.is_empty()
+                                && ctx.input_mut(|i| {
+                                    i.events.contains(&egui::Event::Copy)
+                                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+                                })
+                            {
+                                ctx.copy_text(plain_paths(&selected_files(
+                                    &listing.rows,
+                                    selection,
+                                )));
                             } else if worktree && is_selected && can_update_index {
                                 command = ctx.input_mut(file_write_shortcut);
                             }
@@ -1983,106 +2140,19 @@ impl FileRows<'_> {
                             if response.double_clicked()
                                 && !toggle_selection
                                 && !extend_range
-                                && settings.matching_tool(&file.path).is_some()
+                                && let Some(tool) = settings.matching_tool(&file.path)
                             {
-                                external = true;
+                                launches.push(external(file, tool));
                             }
                             ctx.request_repaint();
                         }
                         remember_file_focus(&ctx, &response);
-                        let batch = is_selected && selection.paths.len() > 1;
-                        let targets = || {
-                            let candidates = if batch {
-                                files
-                            } else {
-                                std::slice::from_ref(file)
-                            };
-                            candidates
-                                .iter()
-                                .filter(|entry| {
-                                    entry.area == area
-                                        && (!batch || selection.paths.contains(&entry.path))
-                                })
-                                .collect::<Vec<_>>()
-                        };
                         response.context_menu(|ui| {
+                            let targets = file_targets(&listing.rows, file, selection);
                             if let Some(root) = root {
-                                let path = root.join(&file.path);
-                                if ui
-                                    .add_enabled(path.is_file(), egui::Button::new("打开"))
-                                    .on_hover_text("用默认应用打开工作树中的文件")
-                                    .on_disabled_hover_text("工作树中没有此文件")
-                                    .clicked()
-                                {
-                                    desktop_action =
-                                        Some((crate::desktop::Action::Open, path.clone()));
-                                    ui.close_menu();
-                                }
-                                let target = crate::desktop::manager_target(&path);
-                                let exists = path.is_file();
-                                let apps = crate::desktop_apps::installed();
-                                if exists
-                                    && let Some(app) = crate::desktop_apps::preferred(&path)
-                                        .and_then(|preferred| {
-                                            apps.iter().find(|app| app.app == preferred)
-                                        })
-                                    && ui.button(format!("用 {} 打开", app.app.name())).clicked()
-                                {
-                                    app_action = Some((app, path.clone()));
-                                    ui.close_menu();
-                                }
-                                ui.menu_button("打开方式", |ui| {
-                                    for app in apps {
-                                        let available = if app.app.is_terminal() {
-                                            path.parent().is_some_and(|parent| parent.is_dir())
-                                        } else {
-                                            exists
-                                        };
-                                        if ui
-                                            .add_enabled(
-                                                available,
-                                                egui::Button::new(app.app.name()),
-                                            )
-                                            .clicked()
-                                        {
-                                            app_action = Some((app, path.clone()));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .add_enabled(exists, egui::Button::new("默认应用"))
-                                        .clicked()
-                                    {
-                                        desktop_action =
-                                            Some((crate::desktop::Action::Open, path.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            target.is_some(),
-                                            egui::Button::new("文件管理器"),
-                                        )
-                                        .clicked()
-                                        && let Some((action, target)) = target
-                                    {
-                                        desktop_action = Some((action, target.to_owned()));
-                                        ui.close_menu();
-                                    }
-                                });
-                                if ui
-                                    .add_enabled(
-                                        target.is_some(),
-                                        egui::Button::new("打开文件管理器"),
-                                    )
-                                    .on_hover_text("在文件管理器中定位工作树路径")
-                                    .on_disabled_hover_text("工作树中没有此路径或其父目录")
-                                    .clicked()
-                                    && let Some((action, target)) = target
-                                {
-                                    desktop_action = Some((action, target.to_owned()));
-                                    ui.close_menu();
-                                }
+                                let local =
+                                    local_targets(&response, root, &targets, listing_changed);
+                                open_menu(ui, &local, targets.len(), &mut launches);
                                 ui.separator();
                             }
                             if can_extend && ui.button(file_select_all_label(area)).clicked() {
@@ -2091,7 +2161,12 @@ impl FileRows<'_> {
                                 response.request_focus();
                                 ui.close_menu();
                             }
-                            if ui.button("查看历史").clicked() {
+                            let history_label = if targets.len() > 1 {
+                                "查看此文件的历史"
+                            } else {
+                                "查看历史"
+                            };
+                            if ui.button(history_label).clicked() {
                                 log_path = Some((file.path.clone(), false));
                                 ui.close_menu();
                             }
@@ -2104,16 +2179,7 @@ impl FileRows<'_> {
                                     directory_menu.show(ui, directory);
                                 });
                             }
-                            if ui.button("复制行号和内容").clicked() {
-                                ctx.copy_text(file_context_paths(
-                                    files, file, selection, details, head,
-                                ));
-                                ui.close_menu();
-                            }
-                            if ui.button("复制路径").clicked() {
-                                ui.ctx().copy_text(file.path.clone());
-                                ui.close_menu();
-                            }
+                            copy_paths_menu(ui, &targets, details, head, true);
                             if worktree
                                 && file.code == 'U'
                                 && !file.is_gitlink()
@@ -2121,6 +2187,9 @@ impl FileRows<'_> {
                                     status.and_then(|status| status.conflicts.get(&file.path))
                             {
                                 ui.separator();
+                                if targets.len() > 1 {
+                                    ui.weak("仅处理右键文件的冲突");
+                                }
                                 if crate::workbook_merge::supported_path(&file.path)
                                     && ui
                                         .add_enabled(
@@ -2176,27 +2245,48 @@ impl FileRows<'_> {
                                 open = Some(file.path.clone());
                                 ui.close_menu();
                             }
+                            if worktree && targets.len() > 1 && file.code == 'U' {
+                                ui.separator();
+                            }
                             if worktree
                                 && let Some(action) = file_write_menu(
                                     ui,
-                                    &targets(),
+                                    &targets,
                                     Some(file),
                                     can_update_index,
                                     status,
                                 )
                             {
-                                command = Some(action);
+                                operation = action.operation(&targets, status);
                             }
-                            if settings.matching_tool(&file.path).is_some()
-                                && ui.button("用外部工具比较").clicked()
+                            let mut matching_tool = settings.tool_matcher();
+                            let matches: Vec<_> = targets
+                                .iter()
+                                .filter_map(|file| {
+                                    matching_tool(&file.path).map(|tool| (*file, tool))
+                                })
+                                .collect();
+                            if !matches.is_empty()
+                                && ui
+                                    .button(batch_label(
+                                        "用外部工具比较",
+                                        matches.len(),
+                                        targets.len(),
+                                    ))
+                                    .clicked()
                             {
-                                chosen = Some(file.clone());
-                                external = true;
+                                if targets.len() == 1 {
+                                    chosen = Some(file.clone());
+                                }
+                                launches.extend(
+                                    matches.into_iter().map(|(file, tool)| external(file, tool)),
+                                );
                                 ui.close_menu();
                             }
                         });
                         if let Some(action) = command {
-                            operation = action.operation(&targets(), status);
+                            operation = action
+                                .operation(&file_targets(&listing.rows, file, selection), status);
                         }
                         let mut tooltip = if let Some(old) = &file.old_path {
                             format!("{old}  →  {}", file.path)
@@ -2233,12 +2323,10 @@ impl FileRows<'_> {
         }
         FileActions {
             directory: directory_menu.action,
-            app_action,
-            desktop_action,
+            launches,
             folder_choice,
             log_path,
             chosen,
-            external,
             operation,
             merge_workbook,
             #[cfg(windows)]
@@ -2507,12 +2595,19 @@ mod tests {
             paths: ["a.json".into(), "b.json".into()].into(),
             anchor: None,
         };
+        let rows = listing_rows(&files, true, false, "");
+        let selected = file_targets(&rows, &files[1], &selection);
+        assert_eq!(plain_paths(&selected), "a.json\nb.json");
         assert_eq!(
-            file_context_paths(&files, &files[1], &selection, None, None),
+            versioned_paths(selected.into_iter(), None, None),
             "a.json\nb.json"
         );
         assert_eq!(
-            file_context_paths(&files, &files[2], &selection, None, None),
+            versioned_paths(
+                file_targets(&rows, &files[2], &selection).into_iter(),
+                None,
+                None
+            ),
             "a.json（版本：暂存区）"
         );
         let details = Details {
@@ -2527,13 +2622,41 @@ mod tests {
         };
         let mut historical = change("new/path", Area::Commit);
         assert_eq!(
-            file_context_paths(&[], &historical, &selection, Some(&details), None),
+            versioned_paths([&historical].into_iter(), Some(&details), None),
             "new/path（版本：revision）"
         );
         historical.code = 'D';
         assert_eq!(
-            file_context_paths(&[], &historical, &selection, Some(&details), None),
+            versioned_paths([&historical].into_iter(), Some(&details), None),
             "new/path（版本：parent）"
+        );
+    }
+
+    #[test]
+    fn copy_uses_filtered_tree_order_and_only_the_clicked_area() {
+        let files = [
+            change("root.txt", Area::Commit),
+            change("资料/带 空格.txt", Area::Commit),
+            change("other.txt", Area::Commit),
+        ];
+        let rows = listing_rows(&files, false, true, "");
+        let selection = FileSelection {
+            area: Some(Area::Commit),
+            paths: [
+                "root.txt".into(),
+                "资料/带 空格.txt".into(),
+                "filtered.txt".into(),
+            ]
+            .into(),
+            anchor: None,
+        };
+        assert_eq!(
+            plain_paths(&file_targets(&rows, &files[0], &selection)),
+            "资料/带 空格.txt\nroot.txt"
+        );
+        assert_eq!(
+            plain_paths(&file_targets(&rows, &files[2], &selection)),
+            "other.txt"
         );
     }
 

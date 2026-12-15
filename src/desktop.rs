@@ -91,32 +91,64 @@ pub(crate) fn move_to_trash(_paths: &[PathBuf]) -> anyhow::Result<()> {
     anyhow::bail!("此平台不支持系统回收站操作")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Action {
+#[derive(Clone, Copy)]
+pub(crate) enum Action<'a> {
     Open,
-    Reveal,
+    Reveal(&'a [PathBuf]),
 }
 
-impl Action {
+impl Action<'_> {
     pub fn run(self, path: &Path) -> anyhow::Result<()> {
         anyhow::ensure!(path.try_exists()?, "本地路径不存在");
         let path = std::path::absolute(path)?;
-        launch(self, &path)
+        if let Action::Reveal(files) = self {
+            let current = files
+                .iter()
+                .filter(|file| file.exists())
+                .map(std::path::absolute)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            launch(Action::Reveal(&current), &path)?;
+            anyhow::ensure!(current.len() == files.len(), "部分文件已不存在");
+            Ok(())
+        } else {
+            launch(self, &path)
+        }
     }
 }
 
-pub(crate) fn manager_target(path: &Path) -> Option<(Action, &Path)> {
-    if path.exists() {
-        Some((Action::Reveal, path))
-    } else {
-        path.parent()
-            .filter(|dir| dir.is_dir())
-            .map(|dir| (Action::Open, dir))
+#[derive(Default)]
+pub(crate) struct LocalTargets {
+    pub files: Vec<PathBuf>,
+    // A missing file still has a useful directory. An empty group opens that folder.
+    pub folders: std::collections::BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl LocalTargets {
+    pub fn collect(paths: impl Iterator<Item = PathBuf>) -> Self {
+        let mut local = Self::default();
+        for path in paths {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            if let Ok(metadata) = path.metadata() {
+                if metadata.is_file() {
+                    local.files.push(path.clone());
+                }
+                local
+                    .folders
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(path);
+            } else if parent.is_dir() {
+                local.folders.entry(parent.to_owned()).or_default();
+            }
+        }
+        local
     }
 }
 
 #[cfg(windows)]
-fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
+fn launch(action: Action<'_>, path: &Path) -> anyhow::Result<()> {
     use std::{
         os::windows::ffi::OsStrExt,
         ptr::{null, null_mut},
@@ -125,7 +157,7 @@ fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
         Foundation::RPC_E_CHANGED_MODE,
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
         UI::{
-            Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW},
+            Shell::{ILFindLastID, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW},
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     };
@@ -138,7 +170,7 @@ fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
             "COM 初始化失败（{init:#x}）"
         );
         let result = match action {
-            Action::Open => {
+            Action::Open | Action::Reveal([]) => {
                 let code = ShellExecuteW(
                     null_mut(),
                     null(),
@@ -153,13 +185,38 @@ fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
                     Err(anyhow::anyhow!("Windows 返回错误 {code}"))
                 }
             }
-            Action::Reveal => {
-                let mut item = null_mut();
+            Action::Reveal(files) => {
+                let mut folder = null_mut();
                 let mut hr =
-                    SHParseDisplayName(wide.as_ptr(), null_mut(), &mut item, 0, null_mut());
+                    SHParseDisplayName(wide.as_ptr(), null_mut(), &mut folder, 0, null_mut());
                 if hr >= 0 {
-                    hr = SHOpenFolderAndSelectItems(item, 0, null(), 0);
-                    CoTaskMemFree(item.cast());
+                    // ILFindLastID borrows the last component of each absolute PIDL.
+                    // Keep the complete allocations alive until Explorer has the group.
+                    let mut items = Vec::with_capacity(files.len());
+                    let mut children = Vec::with_capacity(files.len());
+                    for file in files {
+                        let name: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+                        let mut item = null_mut();
+                        hr =
+                            SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut());
+                        if hr < 0 {
+                            break;
+                        }
+                        items.push(item);
+                        children.push(ILFindLastID(item).cast_const());
+                    }
+                    if hr >= 0 {
+                        hr = SHOpenFolderAndSelectItems(
+                            folder,
+                            children.len() as u32,
+                            children.as_ptr(),
+                            0,
+                        );
+                    }
+                    for item in items {
+                        CoTaskMemFree(item.cast());
+                    }
+                    CoTaskMemFree(folder.cast());
                 }
                 if hr >= 0 {
                     Ok(())
@@ -176,24 +233,20 @@ fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
+fn launch(action: Action<'_>, path: &Path) -> anyhow::Result<()> {
     let mut command = std::process::Command::new("/usr/bin/open");
-    if action == Action::Reveal {
-        command.arg("-R");
-    }
-    let status = command.arg(path).status()?;
+    match action {
+        Action::Open | Action::Reveal([]) => command.arg(path),
+        Action::Reveal(files) => command.arg("-R").args(files),
+    };
+    let status = command.status()?;
     anyhow::ensure!(status.success(), "open 返回 {status}");
     Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn launch(action: Action, path: &Path) -> anyhow::Result<()> {
-    let target = if action == Action::Reveal {
-        path.parent().unwrap_or(path)
-    } else {
-        path
-    };
-    std::process::Command::new("xdg-open").arg(target).spawn()?;
+fn launch(_action: Action<'_>, path: &Path) -> anyhow::Result<()> {
+    std::process::Command::new("xdg-open").arg(path).spawn()?;
     Ok(())
 }
 
@@ -202,17 +255,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manager_resolves_clicked_path_or_existing_parent() -> anyhow::Result<()> {
+    fn manager_groups_existing_files_and_falls_back_to_existing_parents() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("带 空格,notes.txt");
         std::fs::write(&path, "notes")?;
-        assert_eq!(
-            manager_target(&path),
-            Some((Action::Reveal, path.as_path()))
+        let other = dir.path().join("second.txt");
+        std::fs::write(&other, "other")?;
+        let subdir = dir.path().join("子目录");
+        std::fs::create_dir(&subdir)?;
+        let targets = LocalTargets::collect(
+            [
+                path.clone(),
+                other.clone(),
+                dir.path().join("gone"),
+                subdir.join("gone"),
+                dir.path().join("missing/child"),
+            ]
+            .into_iter(),
         );
+        assert_eq!(targets.files, [path.clone(), other]);
+        assert_eq!(targets.folders.len(), 2);
+        assert_eq!(targets.folders[dir.path()], targets.files);
+        assert!(targets.folders[&subdir].is_empty());
         std::fs::remove_file(&path)?;
-        assert_eq!(manager_target(&path), Some((Action::Open, dir.path())));
-        assert!(manager_target(&path.join("missing")).is_none());
         assert!(Action::Open.run(&path).is_err());
         Ok(())
     }

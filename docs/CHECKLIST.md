@@ -151,6 +151,13 @@
 - [x] 冷白蓝主题下验证未暂存列表 Ctrl+A 和右键全选。两种入口都只选择当前筛选命中的五个未暂存文件，筛选框保留文本全选。用 Git 核对批量暂存只增加这五个文件。
 - [x] 验证筛选后的已暂存全选、范围选择、逐项增选和切换提交。冷白蓝与暖灰绿下核对文件标题统一显示「已选 N 项」，实测右键批量暂存、取消暂存和忙时菜单灰显。用 Git 核对索引记录和工作树内容。Windows x64 MSVC Release 共通过 82 项测试。
 
+## 文件面板多选操作
+
+- [x] 在 `b8aa608` 工作树复现右键「复制路径」只得到 `example.cs`。修复后，egui 输入测试用 Ctrl 单击选中两项，右键第一项复制两行。Ctrl+A 后复制、路径历史的树状顺序、筛选框内复制文字和超过十项时的启动确认均通过。
+- [x] Windows Release 隔离会话使用 1120 × 730 视口和 1 倍模拟缩放。在冷白蓝与暖灰绿之间切换，检查焦点、多选高亮、菜单悬停、数量和删除禁用态。选中含空格、中文及已删除的三条路径，右键已删除行复制，粘贴后逐行核对三条路径。菜单显示「打开 (2/3)」，资源管理器在同一目录选中两项。
+- [x] 自动测试覆盖父目录去重、终端目录参数、外部规则优先级和中途缺失一个文件时其余两个比较快照的内容。外部程序使用测试进程代替，未逐一启动编辑器、终端或真实 diff 工具。未在 macOS 实机验收。
+- [x] Rust/Cargo 1.100.1 x64 MSVC，Git 2.53.0.windows.1。通过 `cargo fmt --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、`cargo test --release --locked`、`cargo build --release --locked` 和 `openspec validate apply-file-actions-to-selection --strict`。142 项单元测试与两项集成测试通过，跳过一项 Windows 回收站测试。依赖 epaint 保留已有浮点类型推断警告。
+
 ## 索引操作后的状态校准
 
 - [x] 用 Rust 1.100.0 Windows GNU、Git 2.53.0.windows.1 完成 Release 构建、格式检查、严格 Clippy 和 62 项 Release 测试。自动测试覆盖连续操作合并、子模块缓存的使用范围、过期和 HEAD 变化回退。

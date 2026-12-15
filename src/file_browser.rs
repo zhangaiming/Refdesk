@@ -1116,7 +1116,49 @@ mod tests {
         assert!(
             matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation { operation: crate::git::Operation::DiscardFiles {untracked, ..}, .. }) if untracked == ["example.cs"])
         );
+        let second = find(&mut desk, "report.CsV", true);
+        frame(&mut desk, vec![Event::PointerMoved(second)]);
+        for pressed in [true, false] {
+            frame(
+                &mut desk,
+                vec![Event::PointerButton {
+                    pos: second,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+            );
+        }
+        assert_eq!(desk.file_selection.paths.len(), 2);
+        desk.settings.tools.push(crate::settings::Tool {
+            pattern: "*.csv".into(),
+            command: "example-diff".into(),
+            ..Default::default()
+        });
+        click(&mut desk, row, PointerButton::Secondary);
+        find(&mut desk, "打开 (2)", false);
+        find(&mut desk, "打开文件管理器 (1 个目录)", false);
+        find(&mut desk, "用外部工具比较 (1/2)", false);
+        let copy = find(&mut desk, "复制路径", false);
+        click(&mut desk, copy, PointerButton::Primary);
+        assert_eq!(copied.borrow().as_str(), "example.cs\nreport.CsV");
+        assert_eq!(desk.file_selection.paths.len(), 2);
+        assert_eq!(desk.file.as_ref().unwrap().path, "report.CsV");
+        desk.settings.tools.clear();
+        desk.open_files(
+            &ctx,
+            (0..11)
+                .map(|n| crate::app::FileOpen::Default(root.join(format!("missing-{n}"))))
+                .collect(),
+        );
+        assert!(
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::OpenFiles { jobs, .. }) if jobs.len() == 11)
+        );
+        click(&mut desk, row, PointerButton::Primary);
         press(&mut desk, egui::Key::A);
+        copied.borrow_mut().clear();
+        frame(&mut desk, vec![Event::Copy]);
+        assert_eq!(copied.borrow().as_str(), "example.cs\nreport.CsV");
         press(&mut desk, egui::Key::D);
         assert!(
             matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {operation:crate::git::Operation::DeleteFiles { paths, mode: crate::git::DeleteMode::Trash },..}) if paths == ["example.cs","report.CsV"])
@@ -1155,6 +1197,9 @@ mod tests {
         frame(&mut desk, vec![Event::Text("test".into())]);
         assert!(desk.dialog.is_none());
         assert_eq!(desk.file_query, "test");
+        press(&mut desk, egui::Key::A);
+        frame(&mut desk, vec![Event::Copy]);
+        assert_eq!(copied.borrow().as_str(), "test");
         desk.file_query.clear();
         let mode = find(&mut desk, ".*", false);
         click(&mut desk, mode, PointerButton::Primary);
@@ -1393,6 +1438,11 @@ mod tests {
             assert_eq!(log.files.request, request);
             assert_eq!(log.file.as_ref().unwrap().path, "docs/notes.txt");
         }
+        let history_file = find(&mut desk, "notes.txt", true);
+        click(&mut desk, history_file, PointerButton::Primary);
+        press(&mut desk, egui::Key::A);
+        frame(&mut desk, vec![Event::Copy]);
+        assert_eq!(copied.borrow().as_str(), "docs/notes.txt\n.gitignore");
         let history_field = find(&mut desk, "正则表达式…", true);
         click(&mut desk, history_field, PointerButton::Primary);
         frame(&mut desk, vec![Event::Text("gitignore$".into())]);
