@@ -429,6 +429,8 @@ pub(crate) struct FileSelection {
     pub area: Option<Area>,
     pub paths: BTreeSet<String>,
     pub anchor: Option<String>,
+    pub directories: BTreeSet<crate::ui_inspector::DirectoryKey>,
+    pub index_request: Option<u64>,
 }
 
 impl FileSelection {
@@ -437,6 +439,7 @@ impl FileSelection {
     }
 
     pub(crate) fn select_area(&mut self, area: Area) {
+        self.index_request = None;
         if self.area != Some(area) {
             self.clear();
             self.area = Some(area);
@@ -444,10 +447,42 @@ impl FileSelection {
     }
 
     pub(crate) fn select_single(&mut self, file: &Change) {
+        self.clear();
         self.area = Some(file.area);
         self.anchor = Some(file.path.clone());
-        self.paths.clear();
         self.paths.insert(file.path.clone());
+    }
+
+    fn track_index_operation(&mut self, request: u64, operation: &Operation) {
+        self.index_request = None;
+        if !self.directories.is_empty()
+            && self.area == operation.index_source()
+            && let Operation::Stage(paths) | Operation::Unstage(paths) = operation
+        {
+            let affected: BTreeSet<_> = paths.iter().collect();
+            if self.paths.iter().all(|path| affected.contains(path)) {
+                self.index_request = Some(request);
+            }
+        }
+    }
+
+    fn follow_index_operation(&mut self, request: u64, files: &[Change]) {
+        if self.index_request != Some(request) {
+            return;
+        }
+        self.index_request = None;
+        let Some(source) = self.area else { return };
+        let destination = index_destination(source);
+        let moved: BTreeSet<_> = files
+            .iter()
+            .filter(|file| file.area == destination && self.paths.contains(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        if !moved.is_empty() {
+            self.area = Some(destination);
+            self.paths = moved;
+            self.move_directories(destination);
+        }
     }
 }
 
@@ -2335,6 +2370,10 @@ impl Desk {
             return;
         }
         let request = self.next();
+        if self.active.as_ref() == Some(&root) {
+            self.file_selection
+                .track_index_operation(request, &operation);
+        }
         let state = self.repos.entry(root.clone()).or_default();
         let mut after = operation.after_success(state.status.as_ref());
         if after.refresh.status.is_some()
@@ -2459,6 +2498,10 @@ impl Desk {
                     } => {
                         if let Some(status) = &mut state.status {
                             status.apply_index_operation(&operation, source, &unconfirmed);
+                            if active && unconfirmed.is_empty() {
+                                self.file_selection
+                                    .follow_index_operation(request, &status.files);
+                            }
                         }
                         if active
                             && self.file.as_ref().is_some_and(|file| {
@@ -2499,6 +2542,9 @@ impl Desk {
                 self.tell_operation(path, message, false);
             }
             Err(error) => {
+                if self.file_selection.index_request == Some(request) {
+                    self.file_selection.index_request = None;
+                }
                 if state.history_request == request {
                     state.history_busy = false;
                 }
@@ -2619,6 +2665,10 @@ impl Desk {
                             && cached.head == status.head
                         {
                             cached.replace_index_paths(&paths, status);
+                            if active {
+                                self.file_selection
+                                    .follow_index_operation(request, &cached.files);
+                            }
                             if self
                                 .file
                                 .as_ref()
@@ -2978,6 +3028,12 @@ impl Desk {
                     let mut head_changed = false;
                     match result {
                         Ok(status) => {
+                            if self.active.as_ref() == Some(&path)
+                                && !self.operations.contains(&path)
+                            {
+                                self.file_selection
+                                    .follow_index_operation(state.operation.request, &status.files);
+                            }
                             head_changed = state
                                 .status
                                 .as_ref()

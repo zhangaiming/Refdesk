@@ -951,6 +951,7 @@ mod tests {
         let preview_pane = std::cell::Cell::new(Pane::Files);
         let menu_center = std::cell::Cell::new(Pos2::ZERO);
         let copied = std::cell::RefCell::new(String::new());
+        let row_backgrounds = std::cell::RefCell::new(Vec::new());
         let frame = |desk: &mut Desk, events| {
             desk.events(&ctx);
             desk.request_operation_followups(&ctx);
@@ -990,6 +991,16 @@ mod tests {
                     copied.replace(text.clone());
                 }
             }
+            row_backgrounds.replace(
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.rect.height() == 20.0 => Some((r.rect, r.fill)),
+                        _ => None,
+                    })
+                    .collect(),
+            );
             output
                 .shapes
                 .into_iter()
@@ -1034,6 +1045,40 @@ mod tests {
                 );
             }
         };
+        // A status result can render before the directory catalog arrives and rebuilds the list.
+        // Use the settled rows when sending pointer events immediately after a refresh.
+        let wait_for_files = |desk: &mut Desk, refresh: bool| {
+            let previous = desk
+                .browser
+                .catalog
+                .as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .cloned();
+            let previous_status = desk.browse_context().1;
+            if refresh {
+                desk.refresh(&ctx);
+            }
+            let start = Instant::now();
+            loop {
+                frame(desk, vec![]);
+                if desk
+                    .state()
+                    .is_some_and(|state| !state.status_busy && state.status.is_some())
+                    && desk.browser.result.is_some()
+                    && (!refresh || previous_status != desk.browse_context().1)
+                    && let Some(Ok(files)) = &desk.browser.catalog
+                    && previous.as_ref().is_none_or(|old| !Arc::ptr_eq(old, files))
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "waiting for the file catalog"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_files(&mut desk, false);
         let directory_field = find(&mut desk, "模糊搜索目录…", false);
         click(&mut desk, directory_field, PointerButton::Primary);
         frame(&mut desk, vec![Event::Text("dcs".into())]);
@@ -1116,19 +1161,22 @@ mod tests {
         assert!(
             matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation { operation: crate::git::Operation::DiscardFiles {untracked, ..}, .. }) if untracked == ["example.cs"])
         );
+        let command_click = |desk: &mut Desk, pos| {
+            frame(desk, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    desk,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::COMMAND,
+                    }],
+                );
+            }
+        };
         let second = find(&mut desk, "report.CsV", true);
-        frame(&mut desk, vec![Event::PointerMoved(second)]);
-        for pressed in [true, false] {
-            frame(
-                &mut desk,
-                vec![Event::PointerButton {
-                    pos: second,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::COMMAND,
-                }],
-            );
-        }
+        command_click(&mut desk, second);
         assert_eq!(desk.file_selection.paths.len(), 2);
         desk.settings.tools.push(crate::settings::Tool {
             pattern: "*.csv".into(),
@@ -1281,7 +1329,13 @@ mod tests {
         let name = find(&mut desk, "notes.txt", true);
         click(&mut desk, name, PointerButton::Primary);
         let selected = desk.file.clone().unwrap();
-        let themes = crate::theme::Theme::load(repo.path());
+        let theme_dir = repo.path().join(".git/themes");
+        std::fs::create_dir_all(&theme_dir)?;
+        std::fs::write(
+            theme_dir.join("custom.json"),
+            include_str!("../assets/themes/neutral-light.json").replace("#CCE6FF", "#FFD5A6"),
+        )?;
+        let themes = crate::theme::Theme::load(&theme_dir);
         for (theme, target, expected_tree) in [
             ("cool-light", "以树状形式展示", true),
             ("warm-dark", "以列表形式展示", false),
@@ -1329,9 +1383,10 @@ mod tests {
                 let directory = find(&mut desk, "docs", true);
                 assert!(directory.x < name.x);
                 assert_eq!(name.y - directory.y, 20.0);
-                click(&mut desk, directory, PointerButton::Primary);
+                let arrow = egui::pos2(198.0, directory.y);
+                click(&mut desk, arrow, PointerButton::Primary);
                 assert_next_frame(&mut desk, false);
-                click(&mut desk, directory, PointerButton::Primary);
+                click(&mut desk, arrow, PointerButton::Primary);
                 assert_next_frame(&mut desk, true);
                 click(&mut desk, directory, PointerButton::Secondary);
                 let collapse = find(&mut desk, "折叠全部", false);
@@ -1425,8 +1480,18 @@ mod tests {
                 "missing history tree: {labels:?}"
             );
         };
+        click(&mut desk, directory, PointerButton::Primary);
+        copied.borrow_mut().clear();
+        frame(&mut desk, vec![Event::Copy]);
+        assert_eq!(copied.borrow().as_str(), "docs/notes.txt");
+        press(&mut desk, egui::Key::Z);
+        assert!(desk.dialog.is_none());
         for expanded in [false, true] {
-            click(&mut desk, directory, PointerButton::Primary);
+            click(
+                &mut desk,
+                directory - egui::vec2(29.0, 0.0),
+                PointerButton::Primary,
+            );
             let labels = frame(&mut desk, vec![]);
             assert_eq!(
                 labels.iter().any(|(name, pos)| name == "notes.txt"
@@ -1520,7 +1585,7 @@ mod tests {
         };
         desk.file_query.clear();
         desk.browser.set_folder(String::new());
-        desk.refresh(&ctx);
+        wait_for_files(&mut desk, true);
         find(&mut desk, "one.txt", true);
         let other = find(&mut desk, "example.cs", true);
         click(&mut desk, other, PointerButton::Primary);
@@ -1529,7 +1594,7 @@ mod tests {
             loop {
                 if let Some((_, at)) = frame(desk, vec![])
                     .into_iter()
-                    .find(|(text, at)| text == "batch" && at.x > 180.0)
+                    .rfind(|(text, at)| text == "batch" && at.x > 180.0)
                 {
                     break at;
                 }
@@ -1537,7 +1602,11 @@ mod tests {
             }
         };
         let batch = batch_directory(&mut desk);
-        click(&mut desk, batch, PointerButton::Primary);
+        click(
+            &mut desk,
+            egui::pos2(198.0, batch.y),
+            PointerButton::Primary,
+        );
         let paths = ["batch/child/two.txt", "batch/one.txt"];
         let trash_label = format!("移到{}：目录内文件 (2)…", crate::desktop::TRASH_NAME);
         for (theme_id, label, expected_mode) in [
@@ -1588,6 +1657,7 @@ mod tests {
         ] {
             let batch = batch_directory(&mut desk);
             click(&mut desk, batch, PointerButton::Secondary);
+            frame(&mut desk, vec![]);
             let item = find(&mut desk, label, false);
             click(&mut desk, item, PointerButton::Primary);
             let start = Instant::now();
@@ -1611,7 +1681,13 @@ mod tests {
                 {
                     break;
                 }
-                assert!(start.elapsed() < Duration::from_secs(6), "{label}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "{label}: {:?}, busy: {:?}",
+                    desk.browser.result.as_ref().map(|r| &r.listing.files),
+                    desk.operations
+                );
+                std::thread::sleep(Duration::from_millis(5));
             }
             let output = crate::git::fixture_command(root)
                 .args(["diff", "--cached", "--name-only"])
@@ -1624,6 +1700,121 @@ mod tests {
             };
             assert_eq!(String::from_utf8(output.stdout)?.trim(), expected);
         }
+        // A selected directory's menu includes other selected rows.
+        let batch = batch_directory(&mut desk);
+        command_click(&mut desk, batch);
+        click(&mut desk, batch, PointerButton::Secondary);
+        let copy = find(&mut desk, "复制路径", false);
+        click(&mut desk, copy, PointerButton::Primary);
+        assert_eq!(
+            copied.borrow().as_str(),
+            format!("{}\nexample.cs", paths.join("\n"))
+        );
+        press(&mut desk, egui::Key::Z);
+        assert!(
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {
+            operation: crate::git::Operation::DiscardFiles { untracked, .. }, ..
+        }) if untracked.len() == 3)
+        );
+
+        // Follow the two files across index refreshes, excluding a previously staged sibling.
+        std::fs::write(root.join("batch/already.txt"), "already staged")?;
+        git(&["add", "batch/already.txt"])?;
+        wait_for_files(&mut desk, true);
+        find(&mut desk, "already.txt", true);
+        let other = find(&mut desk, "example.cs", true);
+        click(&mut desk, other, PointerButton::Primary);
+        let batch = batch_directory(&mut desk);
+        let row_has_color = |color| {
+            row_backgrounds
+                .borrow()
+                .iter()
+                .any(|(rect, fill)| rect.contains(batch) && *fill == color)
+        };
+        for id in ["cool-light", "warm-dark", "custom"] {
+            themes
+                .iter()
+                .find(|theme| theme.id == id)
+                .unwrap()
+                .apply(&ctx);
+            let colors = crate::theme::palette(&ctx);
+            frame(&mut desk, vec![Event::PointerMoved(batch)]);
+            frame(&mut desk, vec![]);
+            assert!(row_has_color(colors.hover), "directory hover in {id}");
+            click(&mut desk, batch, PointerButton::Primary);
+            frame(&mut desk, vec![]);
+            assert!(
+                row_has_color(colors.selection),
+                "directory selection in {id}"
+            );
+            assert!(crate::ui_inspector::file_control_focused(&ctx));
+            assert!(desk.operations.insert(root.into()));
+            click(&mut desk, batch, PointerButton::Secondary);
+            let discard = find(&mut desk, "丢弃所选改动 (2)…", false);
+            click(&mut desk, discard, PointerButton::Primary);
+            assert!(desk.dialog.is_none());
+            desk.operations.remove(root);
+            // Dismiss the disabled menu, then select a different row for the next hover.
+            click(&mut desk, Pos2::new(5.0, 550.0), PointerButton::Primary);
+            click(&mut desk, other, PointerButton::Primary);
+        }
+        click(&mut desk, batch, PointerButton::Primary);
+        assert_eq!(
+            desk.file_selection.paths,
+            BTreeSet::from(paths.map(String::from))
+        );
+        frame(&mut desk, vec![Event::Copy]);
+        assert_eq!(copied.borrow().as_str(), paths.join("\n"));
+        for destination in [crate::git::Area::Staged, crate::git::Area::Unstaged] {
+            press(&mut desk, egui::Key::T);
+            let start = Instant::now();
+            loop {
+                frame(&mut desk, vec![]);
+                if desk.operations.is_empty()
+                    && desk.file_selection.area == Some(destination)
+                    && desk.browser.result.as_ref().is_some_and(|r| {
+                        paths.iter().all(|p| {
+                            r.listing
+                                .files
+                                .iter()
+                                .any(|f| f.area == destination && f.path == *p)
+                        })
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "directory shortcut to {destination:?}"
+                );
+            }
+            assert_eq!(
+                desk.file_selection.paths,
+                BTreeSet::from(paths.map(String::from))
+            );
+            let index = crate::git::fixture_command(root)
+                .args(["diff", "--cached", "--name-only"])
+                .output()?;
+            assert!(index.status.success());
+            let expected = if destination == crate::git::Area::Staged {
+                format!("batch/already.txt\n{}", paths.join("\n"))
+            } else {
+                "batch/already.txt".into()
+            };
+            assert_eq!(String::from_utf8(index.stdout)?.trim(), expected);
+        }
+        press(&mut desk, egui::Key::Z);
+        assert!(
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {
+            operation: crate::git::Operation::DiscardFiles { tracked, untracked }, ..
+        }) if tracked.is_empty() && untracked == paths)
+        );
+        press(&mut desk, egui::Key::D);
+        assert!(
+            matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {
+            operation: crate::git::Operation::DeleteFiles { paths: selected, .. }, ..
+        }) if selected == paths)
+        );
         desk.browser.options.tree = false;
         let mut large: Vec<_> = (0..100_000)
             .map(|i| entry(&format!("assets/Item{i:06}.cs"), '='))

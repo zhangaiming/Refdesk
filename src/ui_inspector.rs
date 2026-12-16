@@ -155,6 +155,13 @@ pub(crate) fn directory_selection_target<'a>(
 }
 
 impl FileRow {
+    fn range_path(&self, area: Area) -> Option<&str> {
+        match self {
+            Self::Directory { key, .. } if key.area() == area => Some(&key.path),
+            _ => self.range_file(area).map(|file| file.path.as_str()),
+        }
+    }
+
     fn range_file(&self, area: Area) -> Option<&Change> {
         match self {
             Self::File(file, _)
@@ -238,6 +245,21 @@ impl<'a> FileTree<'a> {
 }
 
 impl DirectoryKey {
+    fn can_extend(&self) -> bool {
+        matches!(
+            self.group,
+            None | Some(FileGroup::Staged | FileGroup::Unstaged)
+        )
+    }
+
+    fn area(&self) -> Area {
+        match self.group {
+            None => Area::Commit,
+            Some(FileGroup::Staged) => Area::Staged,
+            Some(_) => Area::Unstaged,
+        }
+    }
+
     fn descendants<'a>(&'a self, files: &'a [Change]) -> impl Iterator<Item = &'a Change> + Clone {
         files.iter().filter(|file| {
             self.group.is_none_or(|group| FileGroup::of(file) == group)
@@ -404,12 +426,13 @@ impl<'a> VisibleRows<'a> {
             .as_ref()
             .map_or(self.rows.len(), |indices| indices.len())
     }
-    fn row(&self, index: usize) -> &'a FileRow {
-        let source_index = self
-            .indices
+    fn source_index(&self, index: usize) -> usize {
+        self.indices
             .as_ref()
-            .map_or(index, |indices| indices[index]);
-        &self.rows[source_index]
+            .map_or(index, |indices| indices[index])
+    }
+    fn row(&self, index: usize) -> &'a FileRow {
+        &self.rows[self.source_index(index)]
     }
     pub fn iter(&self) -> impl Iterator<Item = &'a FileRow> + Clone + '_ {
         (0..self.len()).map(|index| self.row(index))
@@ -433,13 +456,58 @@ fn batch_index_operation<'a>(
     (!paths.is_empty()).then(|| operation(paths.into_iter().collect()))
 }
 
-fn select_file_range<'a>(
-    rows: impl Iterator<Item = &'a FileRow> + Clone,
+impl FileSelection {
+    fn prune_directories(&mut self) {
+        self.directories.retain(|key| {
+            let prefix = format!("{}/", key.path);
+            self.paths
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|path| path.starts_with(&prefix))
+        });
+    }
+
+    pub(crate) fn move_directories(&mut self, area: Area) {
+        self.prune_directories();
+        self.directories = std::mem::take(&mut self.directories)
+            .into_iter()
+            .map(|mut key| {
+                key.group = Some(if area == Area::Staged {
+                    FileGroup::Staged
+                } else {
+                    FileGroup::Unstaged
+                });
+                key
+            })
+            .collect();
+    }
+
+    fn select_directory(&mut self, key: &DirectoryKey, files: &[Change], toggle: bool) {
+        if !toggle {
+            self.clear();
+        }
+        self.select_area(key.area());
+        self.anchor = Some(key.path.clone());
+        if self.directories.remove(key) {
+            for file in key.descendants(files) {
+                self.paths.remove(&file.path);
+            }
+            self.prune_directories();
+        } else {
+            self.directories.insert(key.clone());
+            self.paths
+                .extend(key.descendants(files).map(|file| file.path.clone()));
+        }
+    }
+}
+
+fn select_file_range(
+    rows: &VisibleRows<'_>,
     end: usize,
     area: Area,
     selection: &mut FileSelection,
 ) {
-    let Some(file) = rows.clone().nth(end).and_then(|row| row.range_file(area)) else {
+    let Some(path) = rows.row(end).range_path(area) else {
         return;
     };
     selection.select_area(area);
@@ -447,18 +515,55 @@ fn select_file_range<'a>(
         .anchor
         .as_deref()
         .and_then(|path| {
-            rows.clone()
-                .position(|row| row.range_file(area).is_some_and(|file| file.path == path))
+            rows.iter().position(|row| match row {
+                FileRow::Directory { key, .. } => {
+                    key.path == path && selection.directories.contains(key)
+                }
+                _ => row.range_path(area) == Some(path),
+            })
         })
         .unwrap_or_else(|| {
-            selection.anchor = Some(file.path.clone());
+            selection.anchor = Some(path.to_owned());
             end
         });
-    select_file_rows(
-        rows.skip(start.min(end)).take(start.abs_diff(end) + 1),
-        area,
-        selection,
-    );
+    let range = start.min(end)..=start.max(end);
+    select_file_rows(range.clone().map(|i| rows.row(i)), area, selection);
+    // File-to-file ranges still skip folded rows. Directory ranges include whole subtrees.
+    if ![start, end]
+        .iter()
+        .any(|&i| matches!(rows.row(i), FileRow::Directory { .. }))
+    {
+        return;
+    }
+    let mut covered = 0;
+    for i in range {
+        let FileRow::Directory {
+            key,
+            end: subtree_end,
+            ..
+        } = rows.row(i)
+        else {
+            continue;
+        };
+        if key.area() != area || (i != start && i != end && !key.can_extend()) {
+            continue;
+        }
+        selection.directories.insert(key.clone());
+        let first = rows.source_index(i) + 1;
+        if first >= covered {
+            selection
+                .paths
+                .extend(
+                    rows.rows[first..*subtree_end]
+                        .iter()
+                        .filter_map(|row| match row {
+                            FileRow::File(file, _) => Some(file.path.clone()),
+                            _ => None,
+                        }),
+                );
+            covered = *subtree_end;
+        }
+    }
 }
 
 fn select_file_rows<'a>(
@@ -467,6 +572,7 @@ fn select_file_rows<'a>(
     selection: &mut FileSelection,
 ) {
     selection.select_area(area);
+    selection.directories.clear();
     selection.paths = rows
         .filter_map(|row| row.range_file(area))
         .map(|file| file.path.clone())
@@ -515,11 +621,12 @@ fn copy_paths_menu(
     details: Option<&crate::git::Details>,
     head: Option<&str>,
     shortcut: bool,
-) {
+) -> bool {
     if ui.button("复制行号和内容").clicked() {
         ui.ctx()
             .copy_text(versioned_paths(targets.iter().copied(), details, head));
         ui.close_menu();
+        return true;
     }
     let mut copy = egui::Button::new("复制路径");
     if shortcut {
@@ -528,7 +635,9 @@ fn copy_paths_menu(
     if ui.add(copy).clicked() {
         ui.ctx().copy_text(plain_paths(targets));
         ui.close_menu();
+        return true;
     }
+    false
 }
 
 fn versioned_paths<'a>(
@@ -1302,12 +1411,27 @@ fn remember_file_focus(ctx: &egui::Context, response: &egui::Response) {
     }
 }
 
+fn focus_tree_selection(ctx: &egui::Context, tree_id: egui::Id) {
+    ctx.memory_mut(|m| m.request_focus(tree_id));
+    ctx.data_mut(|d| d.insert_temp(file_focus_key(), tree_id));
+}
+
 pub(crate) fn file_control_focused(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused())
         .is_some_and(|id| ctx.data(|d| d.get_temp::<egui::Id>(file_focus_key()) == Some(id)))
 }
 
 pub(crate) fn file_search_input(ui: &mut egui::Ui, query: &mut String, regex: bool) -> bool {
+    // Keep keyboard focus in this panel while an index change rebuilds the tree.
+    let tree_id = ui.id().with("file-tree-selection");
+    if ui.memory(|m| m.has_focus(tree_id)) {
+        let focus = ui.interact(
+            Rect::from_min_size(ui.cursor().min, Vec2::ZERO),
+            tree_id,
+            Sense::focusable_noninteractive(),
+        );
+        remember_file_focus(ui.ctx(), &focus);
+    }
     let colors = theme::palette(ui.ctx());
     let response = ui
         .add(
@@ -1527,6 +1651,29 @@ fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
     Some(command)
 }
 
+fn file_shortcuts(
+    ctx: &egui::Context,
+    search_id: egui::Id,
+    rows: &[FileRow],
+    selection: &FileSelection,
+    area: Area,
+    can_write: bool,
+) -> Option<FileCommand> {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        ctx.memory_mut(|m| m.request_focus(search_id));
+    } else if selection.area == Some(area) && !selection.paths.is_empty() {
+        if ctx.input_mut(|i| {
+            i.events.contains(&egui::Event::Copy)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+        }) {
+            ctx.copy_text(plain_paths(&selected_files(rows, selection)));
+        } else if can_write {
+            return ctx.input_mut(file_write_shortcut);
+        }
+    }
+    None
+}
+
 fn file_write_menu(
     ui: &mut egui::Ui,
     targets: &[&Change],
@@ -1711,10 +1858,13 @@ impl FileRows<'_> {
         let mut open = None;
         let mut operation = None;
         let search_id = ui.id().with("file-search");
+        let tree_id = ui.id().with("file-tree-selection");
+        let can_update_index = can_update_index && selection.index_request.is_none();
         let mut merge_workbook = None;
         let mut select_all = None;
         let mut select_all_anchor = None;
         if listing_changed
+            && selection.index_request.is_none()
             && let Some(area) = selection.area
             && !selection.paths.is_empty()
         {
@@ -1726,13 +1876,34 @@ impl FileRows<'_> {
             selection
                 .paths
                 .retain(|path| available.contains(path.as_str()));
+            selection.prune_directories();
+        }
+        if let Some(area) = selection.area
+            && ctx.memory(|m| {
+                m.has_focus(tree_id) && m.allows_interaction(ui.layer_id()) && !m.any_popup_open()
+            })
+        {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+                && selection.directories.iter().all(DirectoryKey::can_extend)
+            {
+                select_all = Some(area);
+            } else if let Some(command) = file_shortcuts(
+                &ctx,
+                search_id,
+                &listing.rows,
+                selection,
+                area,
+                worktree && can_update_index,
+            ) {
+                operation = command.operation(&selected_files(&listing.rows, selection), status);
+            }
         }
         ui.horizontal(|ui| {
             ui.small(format!("{} 项", files.len()));
             if worktree && status_busy {
                 ui.spinner();
             }
-            if selection.paths.len() > 1 {
+            if selection.paths.len() > 1 || !selection.directories.is_empty() {
                 ui.colored_label(colors.muted, format!("已选 {} 项", selection.paths.len()));
             }
         });
@@ -1899,21 +2070,37 @@ impl FileRows<'_> {
                                         label.as_str(),
                                     )
                                 });
-                                if response.clicked() {
-                                    let dirs = Arc::make_mut(folded_dirs);
-                                    if folded {
-                                        dirs.remove(key);
-                                    } else {
-                                        dirs.insert(key.clone());
-                                    }
-                                    ctx.request_repaint();
-                                }
-                                if response.hovered() || response.has_focus() {
-                                    painter.rect_filled(rect, 4.0, colors.hover);
-                                }
                                 let inset = tree_indent(*depth, rect);
                                 let center =
                                     egui::pos2(rect.left() + inset + 10.0, rect.center().y);
+                                if response.clicked() {
+                                    let modifiers = click_modifiers(&response);
+                                    if response
+                                        .interact_pointer_pos()
+                                        .is_some_and(|p| p.x < center.x + 10.0)
+                                    {
+                                        let dirs = Arc::make_mut(folded_dirs);
+                                        if folded {
+                                            dirs.remove(key);
+                                        } else {
+                                            dirs.insert(key.clone());
+                                        }
+                                    } else if modifiers.shift {
+                                        select_file_range(&entries, index, key.area(), selection);
+                                    } else {
+                                        selection.select_directory(key, files, modifiers.command);
+                                    }
+                                    if !selection.directories.is_empty() {
+                                        focus_tree_selection(&ctx, tree_id);
+                                    }
+                                    ctx.request_repaint();
+                                }
+                                let selected = selection.directories.contains(key);
+                                if selected {
+                                    painter.rect_filled(rect, 4.0, colors.selection);
+                                } else if response.hovered() || response.has_focus() {
+                                    painter.rect_filled(rect, 4.0, colors.hover);
+                                }
                                 let mut icon = response.clone();
                                 icon.rect = Rect::from_center_size(center, Vec2::splat(12.0));
                                 egui::collapsing_header::paint_default_icon(
@@ -1933,18 +2120,29 @@ impl FileRows<'_> {
                                 paint_baseline(painter, x, baseline, label, colors.text);
                                 response.on_hover_text(&key.path).context_menu(|ui| {
                                     directory_menu.show(ui, &key.path);
-                                    let targets: Vec<_> = key.descendants(files).collect();
-                                    copy_paths_menu(ui, &targets, details, head, false);
+                                    let targets = if selected {
+                                        selected_files(&listing.rows, selection)
+                                    } else {
+                                        key.descendants(files).collect()
+                                    };
+                                    if copy_paths_menu(ui, &targets, details, head, selected)
+                                        && selected
+                                    {
+                                        focus_tree_selection(&ctx, tree_id);
+                                    }
                                     if worktree {
                                         ui.separator();
                                         if let Some(command) = file_write_menu(
                                             ui,
                                             &targets,
-                                            None,
+                                            targets.first().copied().filter(|_| selected),
                                             can_update_index,
                                             status,
                                         ) {
                                             operation = command.operation(&targets, status);
+                                            if selected {
+                                                focus_tree_selection(&ctx, tree_id);
+                                            }
                                         }
                                     }
 
@@ -1985,24 +2183,14 @@ impl FileRows<'_> {
                                 m.allows_interaction(response.layer_id) && !m.any_popup_open()
                             })
                         {
-                            if ctx.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
-                            }) {
-                                ctx.memory_mut(|m| m.request_focus(search_id));
-                            } else if selection.area == Some(area)
-                                && !selection.paths.is_empty()
-                                && ctx.input_mut(|i| {
-                                    i.events.contains(&egui::Event::Copy)
-                                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
-                                })
-                            {
-                                ctx.copy_text(plain_paths(&selected_files(
-                                    &listing.rows,
-                                    selection,
-                                )));
-                            } else if worktree && is_selected && can_update_index {
-                                command = ctx.input_mut(file_write_shortcut);
-                            }
+                            command = file_shortcuts(
+                                &ctx,
+                                search_id,
+                                &listing.rows,
+                                selection,
+                                area,
+                                worktree && is_selected && can_update_index,
+                            );
                         }
                         if is_selected || response.hovered() {
                             ui.painter().rect_filled(
@@ -2124,7 +2312,7 @@ impl FileRows<'_> {
                             let extend_range = can_extend && modifiers.shift;
                             let toggle_selection = modifiers.command;
                             if extend_range {
-                                select_file_range(entries.iter(), index, area, selection);
+                                select_file_range(&entries, index, area, selection);
                                 chosen = Some(file.clone());
                             } else if toggle_selection {
                                 selection.select_area(area);
@@ -2132,10 +2320,15 @@ impl FileRows<'_> {
                                 if !selection.paths.remove(&file.path) {
                                     selection.paths.insert(file.path.clone());
                                     chosen = Some(file.clone());
+                                } else {
+                                    selection.prune_directories();
                                 }
                             } else {
                                 selection.select_single(file);
                                 chosen = Some(file.clone());
+                            }
+                            if !selection.directories.is_empty() {
+                                focus_tree_selection(&ctx, tree_id);
                             }
                             if response.double_clicked()
                                 && !toggle_selection
@@ -2179,7 +2372,12 @@ impl FileRows<'_> {
                                     directory_menu.show(ui, directory);
                                 });
                             }
-                            copy_paths_menu(ui, &targets, details, head, true);
+                            if copy_paths_menu(ui, &targets, details, head, true)
+                                && is_selected
+                                && !selection.directories.is_empty()
+                            {
+                                focus_tree_selection(&ctx, tree_id);
+                            }
                             if worktree
                                 && file.code == 'U'
                                 && !file.is_gitlink()
@@ -2258,6 +2456,9 @@ impl FileRows<'_> {
                                 )
                             {
                                 operation = action.operation(&targets, status);
+                                if is_selected && !selection.directories.is_empty() {
+                                    focus_tree_selection(&ctx, tree_id);
+                                }
                             }
                             let mut matching_tool = settings.tool_matcher();
                             let matches: Vec<_> = targets
@@ -2472,12 +2673,35 @@ mod tests {
             .search(&crate::file_browser::Paths::new(&files, &[]), || false)
             .unwrap()
             .listing;
-        let targets: Vec<_> = key.descendants(&listing.files).collect();
+        let mut selection = FileSelection::default();
+        selection.select_directory(&key, &listing.files, false);
+        let nested = DirectoryKey {
+            group: key.group,
+            path: "src/ui/nested".into(),
+        };
+        selection.select_directory(&nested, &listing.files, true);
+        let targets = selected_files(&listing.rows, &selection);
+        assert_eq!(
+            plain_paths(&targets),
+            "src/ui/nested/menu.txt\nsrc/ui/name.txt"
+        );
         assert!(targets.iter().all(|file| file.area == Area::Staged));
         assert!(
             matches!(FileCommand::ToggleStage.operation(&targets, None), Some(Operation::Unstage(paths)) if paths == ["old/name.txt", "src/ui/name.txt", "src/ui/nested/menu.txt"])
         );
         assert!(FileCommand::Discard.operation(&targets, None).is_none());
+        selection.select_directory(&nested, &listing.files, true);
+        assert_eq!(selection.paths, BTreeSet::from(["src/ui/name.txt".into()]));
+        let unstaged = DirectoryKey {
+            group: Some(FileGroup::Unstaged),
+            ..key
+        };
+        selection.select_directory(&unstaged, &listing.files, true);
+        assert_eq!(selection.directories, BTreeSet::from([unstaged]));
+        assert!(
+            matches!(selected_index_operation(&listing.files, &selection),
+            Some(Operation::Stage(paths)) if paths == ["src/ui/name.txt"])
+        );
         let history = change("src/ui/history.txt", Area::Commit);
         for command in [
             FileCommand::ToggleStage,
@@ -2486,6 +2710,51 @@ mod tests {
         ] {
             assert!(command.operation(&[&history], None).is_none());
         }
+    }
+
+    #[test]
+    fn shift_range_between_a_folded_directory_and_a_file_keeps_its_anchor() {
+        let area = Area::Unstaged;
+        let files = [
+            change("src/sub/a.txt", area),
+            change("src/b.txt", area),
+            change("c.txt", area),
+            change("d.txt", area),
+        ];
+        let key = DirectoryKey {
+            group: Some(FileGroup::Unstaged),
+            path: "src".into(),
+        };
+        let listing = FileListing {
+            rows: listing_rows(&files, true, true, ""),
+            files: Arc::new(files.to_vec()),
+            directories: Default::default(),
+        };
+        let visible = RowVisibility::default().rows(
+            &listing,
+            1,
+            &Arc::new(BTreeSet::from([key.clone()])),
+            &[],
+        );
+        let mut selection = FileSelection::default();
+        selection.select_directory(&key, &files, false);
+        select_file_range(&visible, 2, area, &mut selection);
+        assert_eq!(selection.anchor.as_deref(), Some("src"));
+        assert_eq!(
+            selection.paths,
+            BTreeSet::from(["src/sub/a.txt".into(), "src/b.txt".into(), "c.txt".into()])
+        );
+        selection.select_single(&files[2]);
+        select_file_range(&visible, 1, area, &mut selection);
+        assert_eq!(selection.anchor.as_deref(), Some("c.txt"));
+        assert_eq!(selection.directories, BTreeSet::from([key]));
+        assert_eq!(selection.paths.len(), 3);
+        select_file_range(&visible, 3, area, &mut selection);
+        assert!(selection.directories.is_empty());
+        assert_eq!(
+            selection.paths,
+            BTreeSet::from(["c.txt".into(), "d.txt".into()])
+        );
     }
 
     #[test]
@@ -2566,6 +2835,7 @@ mod tests {
             area: Some(Area::Unstaged),
             paths: ["a".into(), "z".into()].into(),
             anchor: None,
+            ..Default::default()
         };
         assert_eq!(
             directory_selection_target(rows.iter(), &selected)
@@ -2594,6 +2864,7 @@ mod tests {
             area: Some(Area::Unstaged),
             paths: ["a.json".into(), "b.json".into()].into(),
             anchor: None,
+            ..Default::default()
         };
         let rows = listing_rows(&files, true, false, "");
         let selected = file_targets(&rows, &files[1], &selection);
@@ -2649,6 +2920,7 @@ mod tests {
             ]
             .into(),
             anchor: None,
+            ..Default::default()
         };
         assert_eq!(
             plain_paths(&file_targets(&rows, &files[0], &selection)),
@@ -2676,6 +2948,7 @@ mod tests {
             area: Some(Area::Unstaged),
             paths: BTreeSet::from(["to.txt".into(), "also.txt".into(), "staged.txt".into()]),
             anchor: None,
+            ..Default::default()
         };
         let Some(Operation::Stage(paths)) = selected_index_operation(&files, &selection) else {
             panic!("expected one stage operation");
@@ -2698,6 +2971,10 @@ mod tests {
             change("dir/d.txt", Area::Unstaged),
         ];
         let rows = file_rows(&files, true, "dir/", &[]);
+        let visible = VisibleRows {
+            rows: &rows,
+            indices: None,
+        };
         let area = Area::Unstaged;
         let row_for = |path: &str| {
             rows.iter()
@@ -2708,13 +2985,14 @@ mod tests {
             area: Some(area),
             paths: BTreeSet::from(["not in the range".into()]),
             anchor: Some("dir/c.txt".into()),
+            ..Default::default()
         };
-        select_file_range(rows.iter(), row_for("dir/a.txt"), area, &mut selection);
+        select_file_range(&visible, row_for("dir/a.txt"), area, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["dir/a.txt".into(), "dir/b.txt".into(), "dir/c.txt".into()])
         );
-        select_file_range(rows.iter(), row_for("dir/d.txt"), area, &mut selection);
+        select_file_range(&visible, row_for("dir/d.txt"), area, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["dir/c.txt".into(), "dir/d.txt".into()])
@@ -2722,7 +3000,7 @@ mod tests {
         assert_eq!(selection.anchor.as_deref(), Some("dir/c.txt"));
 
         selection.anchor = Some("hidden.txt".into());
-        select_file_range(rows.iter(), row_for("dir/b.txt"), area, &mut selection);
+        select_file_range(&visible, row_for("dir/b.txt"), area, &mut selection);
         assert_eq!(selection.paths, BTreeSet::from(["dir/b.txt".into()]));
         assert_eq!(selection.anchor.as_deref(), Some("dir/b.txt"));
     }
@@ -2762,10 +3040,15 @@ mod tests {
             change("excluded.txt", Area::Staged),
         ];
         let rows = file_rows(&files, true, "src/", &[]);
+        let visible = VisibleRows {
+            rows: &rows,
+            indices: None,
+        };
         let mut selection = FileSelection {
             area: Some(Area::Unstaged),
             paths: BTreeSet::from(["src/renamed.txt".into(), "src/unstaged.txt".into()]),
             anchor: Some("src/renamed.txt".into()),
+            ..Default::default()
         };
         let end = rows
             .iter()
@@ -2774,7 +3057,7 @@ mod tests {
                     .is_some_and(|file| file.path == "src/other.txt")
             })
             .unwrap();
-        select_file_range(rows.iter(), end, Area::Staged, &mut selection);
+        select_file_range(&visible, end, Area::Staged, &mut selection);
         assert_eq!(selection.paths, BTreeSet::from(["src/other.txt".into()]));
         assert_eq!(selection.anchor.as_deref(), Some("src/other.txt"));
         select_file_rows(rows.iter(), Area::Staged, &mut selection);
@@ -2793,9 +3076,13 @@ mod tests {
             change("src/c.txt", Area::Commit),
         ];
         let rows = file_rows(&files, false, "src/", &[]);
+        let visible = VisibleRows {
+            rows: &rows,
+            indices: None,
+        };
         let mut selection = FileSelection::default();
         selection.select_single(&files[2]);
-        select_file_range(rows.iter(), 0, Area::Commit, &mut selection);
+        select_file_range(&visible, 0, Area::Commit, &mut selection);
         assert_eq!(
             selection.paths,
             BTreeSet::from(["src/a.txt".into(), "src/b.txt".into()])

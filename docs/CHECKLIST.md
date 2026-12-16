@@ -158,6 +158,13 @@
 - [x] 自动测试覆盖父目录去重、终端目录参数、外部规则优先级和中途缺失一个文件时其余两个比较快照的内容。外部程序使用测试进程代替，未逐一启动编辑器、终端或真实 diff 工具。未在 macOS 实机验收。
 - [x] Rust/Cargo 1.100.1 x64 MSVC，Git 2.53.0.windows.1。通过 `cargo fmt --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、`cargo test --release --locked`、`cargo build --release --locked` 和 `openspec validate apply-file-actions-to-selection --strict`。142 项单元测试与两项集成测试通过，跳过一项 Windows 回收站测试。依赖 epaint 保留已有浮点类型推断警告。
 
+## 文件树目录选择
+
+- [x] 在 `3a49d45` 工作树复现路径历史中单击目录名再按 Ctrl+C 得到空文本。修复后复制出 `docs/notes.txt`，Ctrl+Z 不会打开写操作对话框。范围选择测试覆盖折叠目录与文件的正反向选择，另核对重叠目录去重、筛选、重命名和跨组选择。
+- [x] 临时 Git 仓库中选中折叠的 `batch`，连续两次 Ctrl+T，逐次用 `git diff --cached --name-only` 核对暂存与取消暂存。原有的 `batch/already.txt` 始终留在暂存区。Ctrl+Z 和 Ctrl+D 确认框只包含另外两个文件。混选一个文件和该目录后，右键复制三条路径，随后 Ctrl+Z 的确认范围也是这三项。
+- [x] Windows Release 隔离窗口在 1120 × 730、1 倍模拟缩放和冷白蓝下选中 `Docs`，折叠后仍显示「已选 3 项」。同一 egui 测试会话切换冷白蓝、暖灰绿和修改选中色后的外部主题，核对目录悬停色、选中色、焦点及忙时丢弃菜单禁用。连续五轮定向测试通过。暗色和自定义主题未在桌面窗口手动复核。
+- [x] Rust/Cargo 1.100.1 x64 MSVC，Git 2.53.0.windows.1。通过 `cargo fmt --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、`cargo test --release --locked`、`cargo build --release --locked` 和 `openspec validate select-file-tree-directories --strict`。143 项单元测试和两项集成测试通过，跳过一项 Windows 回收站测试。启动器与 Release 产物的 SHA256 一致。
+
 ## 索引操作后的状态校准
 
 - [x] 用 Rust 1.100.0 Windows GNU、Git 2.53.0.windows.1 完成 Release 构建、格式检查、严格 Clippy 和 62 项 Release 测试。自动测试覆盖连续操作合并、子模块缓存的使用范围、过期和 HEAD 变化回退。
