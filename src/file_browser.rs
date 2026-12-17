@@ -1725,11 +1725,11 @@ mod tests {
         let other = find(&mut desk, "example.cs", true);
         click(&mut desk, other, PointerButton::Primary);
         let batch = batch_directory(&mut desk);
-        let row_has_color = |color| {
+        let row_has_color = |pos, color| {
             row_backgrounds
                 .borrow()
                 .iter()
-                .any(|(rect, fill)| rect.contains(batch) && *fill == color)
+                .any(|(rect, fill)| rect.contains(pos) && *fill == color)
         };
         for id in ["cool-light", "warm-dark", "custom"] {
             themes
@@ -1740,14 +1740,23 @@ mod tests {
             let colors = crate::theme::palette(&ctx);
             frame(&mut desk, vec![Event::PointerMoved(batch)]);
             frame(&mut desk, vec![]);
-            assert!(row_has_color(colors.hover), "directory hover in {id}");
+            assert!(
+                row_has_color(batch, colors.hover),
+                "directory hover in {id}"
+            );
             click(&mut desk, batch, PointerButton::Primary);
             frame(&mut desk, vec![]);
             assert!(
-                row_has_color(colors.selection),
+                row_has_color(batch, colors.selection),
                 "directory selection in {id}"
             );
             assert!(crate::ui_inspector::file_control_focused(&ctx));
+            let arrow = egui::pos2(198.0, batch.y);
+            click(&mut desk, arrow, PointerButton::Primary);
+            let child = find(&mut desk, "child", true);
+            assert!(row_has_color(child, colors.selection), "subfolder in {id}");
+            assert_eq!(desk.file_selection.paths.len(), 2);
+            click(&mut desk, arrow, PointerButton::Primary);
             assert!(desk.operations.insert(root.into()));
             click(&mut desk, batch, PointerButton::Secondary);
             let discard = find(&mut desk, "丢弃所选改动 (2)…", false);

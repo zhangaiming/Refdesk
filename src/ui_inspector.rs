@@ -457,14 +457,35 @@ fn batch_index_operation<'a>(
 }
 
 impl FileSelection {
+    fn has_selected_child(paths: &BTreeSet<String>, key: &DirectoryKey) -> bool {
+        let prefix = format!("{}/", key.path);
+        paths
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&prefix))
+    }
+
     fn prune_directories(&mut self) {
-        self.directories.retain(|key| {
-            let prefix = format!("{}/", key.path);
-            self.paths
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|path| path.starts_with(&prefix))
-        });
+        self.directories
+            .retain(|key| Self::has_selected_child(&self.paths, key));
+    }
+
+    fn directory_selected(&self, key: &DirectoryKey) -> bool {
+        if self.directories.is_empty() || self.area != Some(key.area()) {
+            return false;
+        }
+        if self.directories.contains(key) {
+            return true;
+        }
+        // Keep the group when walking up compacted paths such as specs/workbench-layout.
+        let mut parent = key.clone();
+        while let Some(slash) = parent.path.rfind('/') {
+            parent.path.truncate(slash);
+            if self.directories.contains(&parent) {
+                return Self::has_selected_child(&self.paths, key);
+            }
+        }
+        false
     }
 
     pub(crate) fn move_directories(&mut self, area: Area) {
@@ -488,7 +509,7 @@ impl FileSelection {
         }
         self.select_area(key.area());
         self.anchor = Some(key.path.clone());
-        if self.directories.remove(key) {
+        if self.directory_selected(key) {
             for file in key.descendants(files) {
                 self.paths.remove(&file.path);
             }
@@ -2095,7 +2116,7 @@ impl FileRows<'_> {
                                     }
                                     ctx.request_repaint();
                                 }
-                                let selected = selection.directories.contains(key);
+                                let selected = selection.directory_selected(key);
                                 if selected {
                                     painter.rect_filled(rect, 4.0, colors.selection);
                                 } else if response.hovered() || response.has_focus() {
@@ -2679,7 +2700,11 @@ mod tests {
             group: key.group,
             path: "src/ui/nested".into(),
         };
-        selection.select_directory(&nested, &listing.files, true);
+        assert!(selection.directory_selected(&nested));
+        assert!(!selection.directory_selected(&DirectoryKey {
+            group: Some(FileGroup::Unstaged),
+            ..nested.clone()
+        }));
         let targets = selected_files(&listing.rows, &selection);
         assert_eq!(
             plain_paths(&targets),
@@ -2691,6 +2716,7 @@ mod tests {
         );
         assert!(FileCommand::Discard.operation(&targets, None).is_none());
         selection.select_directory(&nested, &listing.files, true);
+        assert!(!selection.directory_selected(&nested));
         assert_eq!(selection.paths, BTreeSet::from(["src/ui/name.txt".into()]));
         let unstaged = DirectoryKey {
             group: Some(FileGroup::Unstaged),

@@ -114,7 +114,7 @@ The workbench SHALL display recent Git commands and their results in an output p
 
 #### Scenario: 选择展开或折叠的目录
 - **WHEN** 用户单击目录名
-- **THEN** 客户端 SHALL 高亮该目录，选择当前分组内该目录及下级目录中符合筛选条件的文件，保持目录展开状态。路径历史的目录只支持只读操作。
+- **THEN** 客户端 SHALL 高亮该目录和同组内包含已选文件的所有下级目录，目录行不重复计数。选择当前分组内该目录及下级目录中符合筛选条件的文件，保持目录展开状态。路径历史的目录只支持只读操作。
 
 #### Scenario: 混选目录和文件
 - **WHEN** 用户通过 Ctrl（macOS 为 ⌘）单击增减目录或文件，或通过 Shift 单击选择范围
