@@ -48,10 +48,10 @@ impl Desk {
         let id = ui.make_persistent_id("find-commit");
         let shortcut = self.dialog.is_none()
             && !crate::ui_inspector::file_control_focused(ctx)
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+            && crate::shortcuts::find(ui, crate::layout::Pane::History);
         let exit_search = !self.search.is_empty()
             && self.dialog.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            && crate::shortcuts::escape(ui, crate::layout::Pane::History);
         let working = self.state().map(|state| state.changes().len());
         let scope = self
             .state()
@@ -75,6 +75,20 @@ impl Desk {
         let mut head = false;
         let mut next = false;
         let mut previous = false;
+        if !self.search.is_empty() {
+            previous = crate::shortcuts::key(
+                ui,
+                crate::layout::Pane::History,
+                egui::Modifiers::SHIFT,
+                egui::Key::F3,
+            );
+            next = crate::shortcuts::key(
+                ui,
+                crate::layout::Pane::History,
+                egui::Modifiers::NONE,
+                egui::Key::F3,
+            );
+        }
         crate::ui::view_header(ui, |ui| {
             heading(ui, crate::layout::Pane::History, "提交图", None);
             self.repository_toolbar(ui, ctx);
@@ -617,6 +631,45 @@ pub(crate) fn path_graph(
     selected: Option<usize>,
     height: f32,
 ) -> Option<usize> {
+    use crate::{layout::Pane, shortcuts};
+    let query = shortcuts::filter(ui, Pane::History, "查找已加载的提交、作者或 SHA…");
+    let id = ui.id().with("path-find");
+    let mut jump = None;
+    let mut matched = None;
+    if !query.is_empty() {
+        let (last, count, index) = ui
+            .data_mut(|d| d.remove_temp::<(String, usize, Option<usize>)>(id))
+            .unwrap_or_default();
+        let previous = shortcuts::key(ui, Pane::History, egui::Modifiers::SHIFT, egui::Key::F3);
+        let next = shortcuts::key(ui, Pane::History, egui::Modifiers::NONE, egui::Key::F3);
+        if last != query || previous || next || count != rows.len() {
+            let anchor = index.filter(|_| last == query && (previous || next));
+            let split = anchor
+                .map_or(0, |i| i + usize::from(!previous))
+                .min(rows.len());
+            let mut order = (split..rows.len()).chain(0..split);
+            let matches = |i: usize| {
+                let c = &rows[i].commit;
+                [&c.subject, &c.author, &c.id]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+            };
+            jump = if previous {
+                order.rev().find(|&i| matches(i))
+            } else {
+                order.find(|&i| matches(i))
+            };
+            matched = jump;
+        } else {
+            matched = index;
+        }
+        if matched.is_none() {
+            ui.weak("未找到");
+        }
+        ui.data_mut(|d| d.insert_temp(id, (query, rows.len(), matched)));
+    } else {
+        ui.data_mut(|d| d.remove::<(String, usize, Option<usize>)>(id));
+    }
     let width = ui.available_width();
     let graph_width = graph_width(width, lanes);
     table_header(ui, width, graph_width);
@@ -624,37 +677,54 @@ pub(crate) fn path_graph(
     let today = Local::now().date_naive();
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("path-graph")
             .max_height(height)
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW, rows.len(), |ui, range| {
-                for index in range {
-                    let row = &rows[index];
-                    let (rect, response) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
-                    row_fill(ui, rect, selected == Some(index), &response, false);
-                    draw_rails(
-                        ui,
-                        rect,
-                        graph_width,
-                        lanes,
-                        &row.graph,
-                        row.commit.parents.len() > 1,
-                        history.head.as_ref() == Some(&row.commit.id),
-                    );
-                    draw_commit(ui, rect, graph_width, history, row, today, false);
-                    if response.clicked() {
-                        chosen = Some(index);
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button("复制 SHA").clicked() {
-                            ui.ctx().copy_text(row.commit.id.clone());
-                            ui.close_menu();
-                        }
-                    });
+            .auto_shrink([false, false]);
+        if let Some(i) = jump {
+            scroll = scroll.vertical_scroll_offset((i as f32 * ROW - height * 0.4).max(0.));
+        }
+        scroll.show_rows(ui, ROW, rows.len(), |ui, range| {
+            for index in range {
+                let row = &rows[index];
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::click());
+                row_fill(
+                    ui,
+                    rect,
+                    selected == Some(index),
+                    &response,
+                    matched == Some(index),
+                );
+                draw_rails(
+                    ui,
+                    rect,
+                    graph_width,
+                    lanes,
+                    &row.graph,
+                    row.commit.parents.len() > 1,
+                    history.head.as_ref() == Some(&row.commit.id),
+                );
+                draw_commit(
+                    ui,
+                    rect,
+                    graph_width,
+                    history,
+                    row,
+                    today,
+                    matched.is_some() && matched != Some(index),
+                );
+                if response.clicked() {
+                    chosen = Some(index);
                 }
-            });
+                response.context_menu(|ui| {
+                    if ui.button("复制 SHA").clicked() {
+                        ui.ctx().copy_text(row.commit.id.clone());
+                        ui.close_menu();
+                    }
+                });
+            }
+        });
     });
     chosen
 }

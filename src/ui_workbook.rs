@@ -167,6 +167,7 @@ impl DiffType for SheetView {
                 let sheet = &changes.sheets[selected];
                 let count = sheet.change_count();
                 if count > 0 {
+                    let shortcut = crate::shortcuts::change_step(ui);
                     let current = if self.sheet.as_deref() == Some(&sheet.name) {
                         self.change
                     } else {
@@ -184,15 +185,17 @@ impl DiffType for SheetView {
                     }
                     if ui
                         .add_enabled(current + 1 < count, compact_button("↓"))
-                        .on_hover_text("下一处变化")
+                        .on_hover_text("下一处变化 (F6)")
                         .clicked()
+                        || (shortcut == 1 && current + 1 < count)
                     {
                         step = 1;
                     }
                     if ui
                         .add_enabled(current > 0, compact_button("↑"))
-                        .on_hover_text("上一处变化")
+                        .on_hover_text("上一处变化 (Shift+F6)")
                         .clicked()
+                        || (shortcut == -1 && current > 0)
                     {
                         step = -1;
                     }

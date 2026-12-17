@@ -123,3 +123,29 @@ The workbench SHALL display recent Git commands and their results in an output p
 #### Scenario: 连续执行快捷命令
 - **WHEN** 用户在选中目录后复制、暂存、取消暂存、丢弃改动或删除
 - **THEN** 文件面板 SHALL 使用与文件行相同的快捷键、资格和确认规则。暂存或取消暂存完成后，选区 SHALL 跟随确认已移至目标分组的路径。目标目录原有的其他文件不得加入选区。取消确认或操作失败时保留选区。
+
+### Requirement: 按源文件行号跳转
+系统 SHALL 在文本差异和逐行追溯视图支持 Ctrl+G。
+#### Scenario: 跳转到源文件行
+- **WHEN** 用户按 Ctrl+G 输入从 1 开始的有效行号并确认
+- **THEN** 视图滚动并突出显示目标行。双栏差异按所选版本定位，必要时临时展开隐藏的上下文。
+#### Scenario: 无效行号或取消
+- **WHEN** 用户提交无效行号或按 Esc
+- **THEN** 无效输入显示提示，Esc 关闭输入框，均不跳转。
+
+### Requirement: 面板快捷键
+系统 SHALL 根据当前操作的面板解释通用快捷键。
+#### Scenario: 在面板中操作
+- **WHEN** 用户按 Ctrl+F 或 Ctrl+C
+- **THEN** 支持该操作的活动面板查找或复制本面板内容，其他面板不响应。输入框保留文本编辑快捷键。
+#### Scenario: 在代码视图中操作
+- **WHEN** 用户在文本差异或追溯中查找、复制、全选、跳转或取消
+- **THEN** 两个视图使用相同的快捷键，路径历史中的快捷键不触发背后的面板。
+
+#### Scenario: 键盘切换面板
+- **WHEN** 用户按 Ctrl+Shift+数字选择面板
+- **THEN** 工作台显示并激活对应面板，后续操作针对该面板。
+
+#### Scenario: 文件与变更导航
+- **WHEN** 用户按 Ctrl+L、Ctrl+Shift+L 或 F6、Shift+F6
+- **THEN** 文件视图按所选目标打开历史或追溯，差异视图按方向定位相邻变更。

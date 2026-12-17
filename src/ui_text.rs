@@ -44,7 +44,8 @@ impl TextDiffNavigation {
             .focus
             .unwrap_or_else(|| (self.offset / TEXT_ROW_HEIGHT) as usize);
         let previous = changes.partition_point(|&row| row < anchor);
-        let next = previous + usize::from(self.focus.is_some());
+        let next =
+            previous + usize::from(self.focus.is_some() && changes.get(previous) == Some(&anchor));
         (
             previous.checked_sub(1).map(|index| changes[index]),
             changes.get(next).copied(),
@@ -91,6 +92,7 @@ pub(crate) struct TextView {
     navigation: TextDiffNavigation,
     scroll_version: u64,
     positioned: bool,
+    pending_line: Option<(Column, usize)>,
     rows: Option<TextRows>,
     interaction: Interaction,
     horizontal: [HorizontalView; 2],
@@ -186,6 +188,42 @@ impl DiffType for TextView {
 }
 
 impl TextView {
+    fn reveal_line(
+        &mut self,
+        changes: &TextChanges,
+        column: Column,
+        number: usize,
+    ) -> Option<usize> {
+        let aligned = changes.lines.iter().position(|line| {
+            let entry = match column {
+                Column::Left => &line.old,
+                Column::Right => &line.new,
+            };
+            entry.as_ref().is_some_and(|(n, _)| *n == number)
+        })?;
+        let rows = self.rows.as_mut()?;
+        if let Ok(index) = rows.indices.binary_search(&aligned) {
+            return Some(index);
+        }
+        // Reveal just this context without changing the saved changes-only preference.
+        let (mut indices, mut blocks) = text_diff_rows(&changes.lines, true);
+        let start = aligned.saturating_sub(CONTEXT_LINES);
+        let end = (aligned + CONTEXT_LINES + 1).min(changes.lines.len());
+        let first = indices.partition_point(|&i| i < start);
+        let last = indices.partition_point(|&i| i < end);
+        for block in &mut blocks {
+            if *block >= last {
+                *block += (end - start) - (last - first);
+            } else if *block >= first {
+                *block = first + indices[*block] - start;
+            }
+        }
+        indices.splice(first..last, start..end);
+        rows.indices = indices;
+        rows.blocks = blocks;
+        Some(first + aligned - start)
+    }
+
     fn update_rows(&mut self, changes: &TextChanges, changes_only: bool) {
         if self
             .rows
@@ -233,17 +271,20 @@ impl TextView {
             }
             let response =
                 ui.add_enabled(changes.is_some(), Checkbox::new(changes_only, "仅显示变更"));
+            let step = crate::shortcuts::change_step(ui);
             if ui
                 .add_enabled(targets.1.is_some(), compact_button("↓"))
-                .on_hover_text("下一处变更")
+                .on_hover_text("下一处变更 (F6)")
                 .clicked()
+                || step == 1
             {
                 jump = targets.1;
             }
             if ui
                 .add_enabled(targets.0.is_some(), compact_button("↑"))
-                .on_hover_text("上一处变更")
+                .on_hover_text("上一处变更 (Shift+F6)")
                 .clicked()
+                || step == -1
             {
                 jump = targets.0;
             }
@@ -258,6 +299,34 @@ impl TextView {
             }
         });
 
+        let lengths = sides
+            .each_ref()
+            .map(|side| side.ready().map_or(0, |doc| doc.lines.len()));
+        let requested = self.interaction.go_to_line(ui, lengths);
+        // A user may navigate the raw source before the aligned comparison arrives.
+        let line_jump = if changes.is_some() {
+            requested.or(self.pending_line.take())
+        } else {
+            if requested.is_some() {
+                self.pending_line = requested;
+            }
+            requested
+        };
+        if let Some((column, number)) = line_jump {
+            jump = match changes {
+                Some(changes) => self.reveal_line(changes, column, number),
+                None => Some(number - 1),
+            };
+            if let Some(row) = jump
+                && let Some(text) = sides[column.index()]
+                    .ready()
+                    .and_then(|doc| doc.lines.get(number - 1))
+            {
+                self.positioned = true;
+                self.horizontal[column.index()].offset = 0.;
+                self.interaction.select_line(column, row, text);
+            }
+        }
         let rows = self.rows.as_ref();
         let count = rows.map_or_else(
             || {
@@ -637,6 +706,37 @@ mod tests {
         assert_eq!(rows, (5..35).chain(45..56).collect::<Vec<_>>());
         assert_eq!(blocks, [5, 24, 35]);
         assert!(text_diff_rows(&lines[..10], true).0.is_empty());
+    }
+
+    #[test]
+    fn source_line_jump_tracks_insertions_and_preserves_block_navigation() {
+        let changes = TextChanges {
+            lines: (1..=100)
+                .map(|n| Line {
+                    old: (n > 1).then(|| (n - 1, String::new())),
+                    new: Some((n, String::new())),
+                    kind: match n {
+                        1 => Kind::Add,
+                        90 => Kind::Replace,
+                        _ => Kind::Equal,
+                    },
+                })
+                .collect(),
+            added: 2,
+            removed: 1,
+            inline: Default::default(),
+        };
+        let mut view = TextView::default();
+        view.update_rows(&changes, true);
+        let left = view.reveal_line(&changes, Column::Left, 40).unwrap();
+        let right = view.reveal_line(&changes, Column::Right, 40).unwrap();
+        let rows = view.rows.as_ref().unwrap();
+        assert_eq!(rows.indices[left], 40);
+        assert_eq!(rows.indices[right], 39);
+        view.navigation.update(0., Some(left));
+        let (prev, next) = view.navigation.targets(&rows.blocks);
+        assert_eq!(rows.indices[prev.unwrap()], 0);
+        assert_eq!(rows.indices[next.unwrap()], 89);
     }
 
     #[test]

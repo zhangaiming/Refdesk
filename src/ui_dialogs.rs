@@ -896,12 +896,23 @@ impl Desk {
                 });
                 ui.add_space(12.0);
                 ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                    if ui.button("复制").clicked() {
+                    if ui.button("复制").clicked()
+                        || (ui
+                            .memory(|m| m.allows_interaction(ui.layer_id()) && !m.any_popup_open())
+                            && !crate::shortcuts::editing(ui)
+                            && ui.input_mut(|i| {
+                                i.events.contains(&egui::Event::Copy)
+                                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+                            }))
+                    {
                         ui.ctx().copy_text(line.clone());
                     }
                 });
             });
-            if closed {
+            if closed
+                || (self.dialog.is_none()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+            {
                 self.show_full_line = None;
             }
         }

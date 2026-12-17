@@ -760,6 +760,7 @@ fn commit_message_box(
     hint: &str,
     enabled: bool,
 ) -> egui::Response {
+    crate::shortcuts::message_matches(ui, draft);
     let colors = theme::palette(ui.ctx());
     let footer_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
     let height = (ui.available_height() - footer_height).max(0.0);
@@ -969,6 +970,9 @@ impl Desk {
                     });
                 });
             } else if let Some(details) = &self.details {
+                if crate::shortcuts::message_matches(ui, &details.message) {
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("commit-detail")
                     .max_height(ui.available_height().max(0.0))
@@ -1367,6 +1371,18 @@ pub(crate) fn file_toolbar(
     main: bool,
 ) -> bool {
     let mut edit_exceptions = false;
+    if crate::shortcuts::active(ui, crate::layout::Pane::Files) {
+        for (key, value, enabled) in [
+            (egui::Key::Num0, &mut options.recursive, true),
+            (egui::Key::Num1, &mut options.unchanged, true),
+            (egui::Key::Num2, &mut options.untracked, worktree),
+            (egui::Key::Num3, &mut options.ignored, worktree),
+        ] {
+            if enabled && crate::shortcuts::pressed(ui, egui::Modifiers::COMMAND, key) {
+                *value = !*value;
+            }
+        }
+    }
     if !main {
         crate::ui::view_menu(ui, |ui| {
             options.display_menu(ui);
@@ -1447,8 +1463,21 @@ pub(crate) fn file_control_focused(ctx: &egui::Context) -> bool {
 }
 
 pub(crate) fn file_search_input(ui: &mut egui::Ui, query: &mut String, regex: bool) -> bool {
+    let find = crate::shortcuts::find(ui, crate::layout::Pane::Files);
+    let clear = crate::shortcuts::escape(ui, crate::layout::Pane::Files);
+    if clear {
+        query.clear();
+    }
     // Keep keyboard focus in this panel while an index change rebuilds the tree.
     let tree_id = ui.id().with("file-tree-selection");
+    if clear
+        || (crate::shortcuts::active(ui, crate::layout::Pane::Files)
+            && ui
+                .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("focus-files-by-key")))
+                .unwrap_or(false))
+    {
+        focus_tree_selection(ui.ctx(), tree_id);
+    }
     if ui.memory(|m| m.has_focus(tree_id)) {
         let focus = ui.interact(
             Rect::from_min_size(ui.cursor().min, Vec2::ZERO),
@@ -1473,8 +1502,11 @@ pub(crate) fn file_search_input(ui: &mut egui::Ui, query: &mut String, regex: bo
             .desired_width(f32::INFINITY),
         )
         .on_hover_text(format!("{MULTI_SELECT_MODIFIER}+F 筛选文件"));
+    if find {
+        response.request_focus();
+    }
     remember_file_focus(ui.ctx(), &response);
-    response.changed()
+    response.changed() || clear
 }
 
 fn batch_label(label: &str, eligible: usize, total: usize) -> String {
@@ -1650,7 +1682,7 @@ enum FileCommand {
     Delete(DeleteMode),
 }
 
-fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
+fn file_write_shortcut(input: &mut egui::InputState, area: Area) -> Option<FileCommand> {
     let (index, command) = input.events.iter().enumerate().find_map(|(index, event)| {
         let egui::Event::Key {
             key,
@@ -1662,6 +1694,15 @@ fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
         else {
             return None;
         };
+        if *key == egui::Key::Delete && modifiers.is_none() {
+            return Some((index, FileCommand::Delete(DeleteMode::Trash)));
+        }
+        if area == Area::Staged
+            && *key == egui::Key::T
+            && modifiers.matches_exact(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
+        {
+            return Some((index, FileCommand::ToggleStage));
+        }
         if !modifiers.matches_exact(egui::Modifiers::COMMAND) {
             return None;
         }
@@ -1679,22 +1720,19 @@ fn file_write_shortcut(input: &mut egui::InputState) -> Option<FileCommand> {
 
 fn file_shortcuts(
     ctx: &egui::Context,
-    search_id: egui::Id,
     rows: &[FileRow],
     selection: &FileSelection,
     area: Area,
     can_write: bool,
 ) -> Option<FileCommand> {
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-        ctx.memory_mut(|m| m.request_focus(search_id));
-    } else if selection.area == Some(area) && !selection.paths.is_empty() {
+    if selection.area == Some(area) && !selection.paths.is_empty() {
         if ctx.input_mut(|i| {
             i.events.contains(&egui::Event::Copy)
                 || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
         }) {
             ctx.copy_text(plain_paths(&selected_files(rows, selection)));
         } else if can_write {
-            return ctx.input_mut(file_write_shortcut);
+            return ctx.input_mut(|i| file_write_shortcut(i, area));
         }
     }
     None
@@ -1752,7 +1790,16 @@ fn file_write_menu(
             Some(file) if file.code == 'U' => "暂存解决结果".into(),
             Some(_) => "暂存".into(),
         };
-        if button(ui, label, "T", true) {
+        if button(
+            ui,
+            label,
+            if first.area == Area::Staged {
+                "Shift+T"
+            } else {
+                "T"
+            },
+            true,
+        ) {
             return Some(FileCommand::ToggleStage);
         }
     }
@@ -1884,7 +1931,7 @@ impl FileRows<'_> {
         #[cfg(windows)]
         let mut open = None;
         let mut operation = None;
-        let search_id = ui.id().with("file-search");
+        let shortcuts = crate::shortcuts::active(ui, crate::layout::Pane::Files);
         let tree_id = ui.id().with("file-tree-selection");
         let can_update_index = can_update_index && selection.index_request.is_none();
         let mut merge_workbook = None;
@@ -1905,7 +1952,58 @@ impl FileRows<'_> {
                 .retain(|path| available.contains(path.as_str()));
             selection.prune_directories();
         }
+        if shortcuts && !crate::shortcuts::editing(ui) && !selection.paths.is_empty() {
+            use crate::shortcuts::pressed;
+            use egui::{Key, Modifiers};
+            let history = pressed(ui, Modifiers::COMMAND, Key::L);
+            let trace = pressed(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::L);
+            let relative = pressed(ui, Modifiers::ALT | Modifiers::SHIFT, Key::Insert);
+            let absolute = pressed(ui, Modifiers::ALT, Key::Insert);
+            if history || trace || relative || absolute {
+                let targets = selected_files(&listing.rows, selection);
+                if history && selection.directories.len() == 1 {
+                    if let Some(dir) = selection.directories.first() {
+                        log_path = Some((dir.path.clone(), true));
+                    }
+                } else if (history || trace) && selection.directories.is_empty() {
+                    let target = targets
+                        .iter()
+                        .copied()
+                        .find(|file| selection.anchor.as_ref() == Some(&file.path))
+                        .or_else(|| targets.first().copied());
+                    if let Some(file) = target {
+                        if history {
+                            log_path = Some((file.path.clone(), false));
+                        } else if !file.is_gitlink() && !file.path.ends_with('/') {
+                            blame = Some((
+                                crate::git::compare(file, details, head),
+                                file.old_path.clone(),
+                            ));
+                        }
+                    }
+                } else if relative && !targets.is_empty() {
+                    ctx.copy_text(plain_paths(&targets));
+                } else if absolute
+                    && !targets.is_empty()
+                    && let Some(root) = root
+                {
+                    ctx.copy_text(
+                        targets
+                            .iter()
+                            .map(|file| {
+                                root.join(&file.path)
+                                    .display()
+                                    .to_string()
+                                    .replace('/', std::path::MAIN_SEPARATOR_STR)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            }
+        }
         if let Some(area) = selection.area
+            && shortcuts
             && ctx.memory(|m| {
                 m.has_focus(tree_id) && m.allows_interaction(ui.layer_id()) && !m.any_popup_open()
             })
@@ -1916,7 +2014,6 @@ impl FileRows<'_> {
                 select_all = Some(area);
             } else if let Some(command) = file_shortcuts(
                 &ctx,
-                search_id,
                 &listing.rows,
                 selection,
                 area,
@@ -2192,6 +2289,7 @@ impl FileRows<'_> {
                         let area = file.area;
                         let can_extend = entries.row(index).range_file(area).is_some();
                         if can_extend
+                            && shortcuts
                             && response.has_focus()
                             && ctx.memory(|memory| memory.allows_interaction(response.layer_id))
                             && ctx.input_mut(|input| {
@@ -2205,14 +2303,14 @@ impl FileRows<'_> {
                         let is_selected =
                             selection.area == Some(area) && selection.paths.contains(&file.path);
                         let mut command = None;
-                        if response.has_focus()
+                        if shortcuts
+                            && response.has_focus()
                             && ctx.memory(|m| {
                                 m.allows_interaction(response.layer_id) && !m.any_popup_open()
                             })
                         {
                             command = file_shortcuts(
                                 &ctx,
-                                search_id,
                                 &listing.rows,
                                 selection,
                                 area,
@@ -2386,14 +2484,24 @@ impl FileRows<'_> {
                             } else {
                                 "查看历史"
                             };
-                            if ui.button(history_label).clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(history_label)
+                                        .shortcut_text(format!("{MULTI_SELECT_MODIFIER}+L")),
+                                )
+                                .clicked()
+                            {
                                 log_path = Some((file.path.clone(), false));
                                 ui.close_menu();
                             }
                             if !file.is_gitlink()
                                 && !file.path.ends_with('/')
                                 && ui
-                                    .button("逐行追溯 (Blame)")
+                                    .add(
+                                        egui::Button::new("逐行追溯 (Blame)").shortcut_text(
+                                            format!("{MULTI_SELECT_MODIFIER}+Shift+L"),
+                                        ),
+                                    )
                                     .on_hover_text("查看此文件每一行的提交、作者和日期")
                                     .clicked()
                             {

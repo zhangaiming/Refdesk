@@ -523,7 +523,7 @@ mod tests {
             removed: 1,
             inline: Default::default(),
         };
-        let doc = TextDocument::parse(b"pending source").unwrap();
+        let doc = TextDocument::parse("pending source\n".repeat(100).as_bytes()).unwrap();
         for compact in [false, true] {
             let ctx = egui::Context::default();
             ctx.set_visuals(if compact {
@@ -593,6 +593,18 @@ mod tests {
                 }
                 assert!(frame(true, vec![]).iter().any(|s| s == "new 1"));
             }
+            let key = |key, modifiers| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            frame(true, vec![key(egui::Key::G, egui::Modifiers::COMMAND)]);
+            frame(true, vec![egui::Event::Text("32".into())]);
+            frame(true, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert!(frame(true, vec![]).iter().any(|s| s == "new 32"));
+            assert_eq!(changes_only, compact);
         }
     }
 }

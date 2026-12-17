@@ -7,6 +7,7 @@ use crate::history::Row;
 use crate::ui_inspector::{
     FileActions, FileRows, directory_selection_target, file_search_input, file_toolbar,
 };
+use crate::{layout::Pane, shortcuts};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -190,6 +191,12 @@ impl Desk {
         let close = crate::ui_dialogs::show_dialog(window, ctx, &title, self.focused, |ui| {
             ui.push_id((&log.path, &log.revision), |ui| {
                 let height = ui.available_height();
+                shortcuts::track(ui, Pane::History, ui.available_rect_before_wrap());
+                if (shortcuts::copy(ui, Pane::History) || shortcuts::copy(ui, Pane::Commit))
+                    && let Some(row) = log.selected.and_then(|i| log.rows.get(i))
+                {
+                    ctx.copy_text(row.commit.id.clone());
+                }
                 ui.horizontal(|ui| {
                     ui.strong("提交图");
                     if log.busy {
@@ -214,7 +221,11 @@ impl Desk {
                 ui.separator();
                 let middle_height = (height * 0.31).max(126.0);
                 ui.columns(2, |columns| {
+                    shortcuts::track(&columns[0], Pane::Commit, columns[0].max_rect());
                     columns[0].strong("提交详情");
+                    if let Some(Ok(details)) = &log.details {
+                        shortcuts::message_matches(&mut columns[0], &details.message);
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt(("commit-detail", log.selected))
                         .max_height(middle_height - 22.0)
@@ -258,6 +269,7 @@ impl Desk {
                         egui::vec2(ui.available_width(), middle_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
+                            shortcuts::track(ui, Pane::Files, ui.max_rect());
                             let files = &mut log.files;
                             let before = files.options;
                             file_toolbar(ui, &mut files.options, &files.query, false, false);
@@ -366,6 +378,7 @@ impl Desk {
                     );
                 });
                 ui.separator();
+                shortcuts::track(ui, Pane::Diff, ui.available_rect_before_wrap());
                 let path = log.file.as_ref().map(|file| file.path.as_str());
                 if let (Some(pair), Some(diff)) = (&log.pair, &mut log.diff) {
                     diff.poll(ctx);

@@ -524,12 +524,19 @@ impl Desk {
         } else {
             "模糊搜索目录…"
         };
-        changed |= ui
-            .add(
-                crate::ui::filter_field(&mut self.browser.directory_query, hint)
-                    .desired_width(f32::INFINITY),
-            )
-            .changed();
+        if crate::shortcuts::escape(ui, Pane::Directories) {
+            changed |= !self.browser.directory_query.is_empty();
+            self.browser.directory_query.clear();
+        }
+        let find = crate::shortcuts::find(ui, Pane::Directories);
+        let edit = ui.add(
+            crate::ui::filter_field(&mut self.browser.directory_query, hint)
+                .desired_width(f32::INFINITY),
+        );
+        if find {
+            edit.request_focus();
+        }
+        changed |= edit.changed();
         if changed {
             self.browser.directory_request = 0;
             self.browser.directory_result = None;
@@ -597,6 +604,14 @@ impl Desk {
                     }
                 }
             }
+        }
+        if crate::shortcuts::key(
+            ui,
+            Pane::Directories,
+            egui::Modifiers::COMMAND,
+            egui::Key::L,
+        ) {
+            menu.action = Some(DirectoryAction::History(folder.clone()));
         }
         self.browser.set_folder(folder);
         if let Some(action) = menu.action {
@@ -1143,7 +1158,7 @@ mod tests {
             click(&mut desk, copy, PointerButton::Primary);
         }
         find(&mut desk, "模糊搜索…", false);
-        let press = |desk: &mut Desk, key| {
+        let shortcut = |desk: &mut Desk, key, modifiers| {
             for pressed in [true, false] {
                 frame(
                     desk,
@@ -1152,11 +1167,12 @@ mod tests {
                         physical_key: None,
                         pressed,
                         repeat: false,
-                        modifiers: egui::Modifiers::COMMAND,
+                        modifiers,
                     }],
                 );
             }
         };
+        let press = |desk: &mut Desk, key| shortcut(desk, key, egui::Modifiers::COMMAND);
         let row = find(&mut desk, "example.cs", true);
         click(&mut desk, row, PointerButton::Primary);
         press(&mut desk, egui::Key::Z);
@@ -1209,13 +1225,36 @@ mod tests {
         copied.borrow_mut().clear();
         frame(&mut desk, vec![Event::Copy]);
         assert_eq!(copied.borrow().as_str(), "example.cs\nreport.CsV");
+        shortcut(&mut desk, egui::Key::Insert, egui::Modifiers::ALT);
+        assert_eq!(
+            *copied.borrow(),
+            format!(
+                "{}\n{}",
+                root.join("example.cs").display(),
+                root.join("report.CsV").display()
+            )
+        );
+        shortcut(
+            &mut desk,
+            egui::Key::Insert,
+            egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+        );
+        assert_eq!(copied.borrow().as_str(), "example.cs\nreport.CsV");
         press(&mut desk, egui::Key::D);
         assert!(
             matches!(desk.dialog.take(), Some(crate::app::Dialog::Operation {operation:crate::git::Operation::DeleteFiles { paths, mode: crate::git::DeleteMode::Trash },..}) if paths == ["example.cs","report.CsV"])
         );
         for destination in [crate::git::Area::Staged, crate::git::Area::Unstaged] {
             press(&mut desk, egui::Key::A);
-            press(&mut desk, egui::Key::T);
+            if destination == crate::git::Area::Unstaged {
+                shortcut(
+                    &mut desk,
+                    egui::Key::T,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+            } else {
+                press(&mut desk, egui::Key::T);
+            }
             let start = Instant::now();
             loop {
                 frame(&mut desk, vec![]);
@@ -1422,9 +1461,19 @@ mod tests {
         for theme in ["cool-light", "warm-dark"] {
             themes.iter().find(|t| t.id == theme).unwrap().apply(&ctx);
             let name = find(&mut desk, "notes.txt", true);
-            click(&mut desk, name, PointerButton::Secondary);
-            let item = find(&mut desk, "逐行追溯 (Blame)", false);
-            click(&mut desk, item, PointerButton::Primary);
+            if theme == "warm-dark" {
+                click(&mut desk, name, PointerButton::Primary);
+                shortcut(
+                    &mut desk,
+                    egui::Key::L,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                );
+                assert!(desk.browser.log.is_none());
+            } else {
+                click(&mut desk, name, PointerButton::Secondary);
+                let item = find(&mut desk, "逐行追溯 (Blame)", false);
+                click(&mut desk, item, PointerButton::Primary);
+            }
             let link = find(&mut desk, &id[..8], false);
             click(&mut desk, link, PointerButton::Primary);
             find(&mut desk, "提交详情", false);

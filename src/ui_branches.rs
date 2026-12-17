@@ -475,8 +475,16 @@ impl Desk {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 new = ui
                     .add_enabled(count.is_some() && can_switch, header_add_button)
-                    .on_hover_text("新建并切换分支")
-                    .clicked();
+                    .on_hover_text("新建并切换分支 (F7)")
+                    .clicked()
+                    || (count.is_some()
+                        && can_switch
+                        && crate::shortcuts::key(
+                            ui,
+                            crate::layout::Pane::Branches,
+                            egui::Modifiers::NONE,
+                            egui::Key::F7,
+                        ));
                 if small_button(ui, "全部")
                     .on_hover_text("显示所有分支提交")
                     .clicked()
@@ -485,13 +493,20 @@ impl Desk {
                 }
             });
         });
-        ui.add(
+        if crate::shortcuts::escape(ui, crate::layout::Pane::Branches) {
+            self.branch_query.clear();
+        }
+        let find = crate::shortcuts::find(ui, crate::layout::Pane::Branches);
+        let edit = ui.add(
             filter_field(
                 &mut self.branch_query,
                 RichText::new("筛选分支和标签…").color(colors.subtle),
             )
             .desired_width(f32::INFINITY),
         );
+        if find {
+            edit.request_focus();
+        }
 
         if let Some(state) = self.state()
             && let Some(history) = state.history_info()
@@ -499,6 +514,22 @@ impl Desk {
             let needle = self.branch_query.trim().to_lowercase();
             let selection = state.filter.checks();
             let groups = build_groups(&history.refs, &history.branch, &needle, &selection);
+            if !crate::shortcuts::editing(ui)
+                && crate::shortcuts::key(
+                    ui,
+                    crate::layout::Pane::Branches,
+                    egui::Modifiers::COMMAND,
+                    egui::Key::A,
+                )
+            {
+                let mut names = BTreeSet::new();
+                for group in &groups {
+                    group.set_checked(&mut names, true);
+                }
+                if !names.is_empty() {
+                    action = Some(BranchAction::Filter(HistoryScope::Selected(names)));
+                }
+            }
             let mut view = BranchView {
                 refs: &history.refs,
                 can_switch,

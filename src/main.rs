@@ -22,6 +22,7 @@ mod logging;
 mod macos_menu;
 mod path_history;
 mod settings;
+mod shortcuts;
 mod syntax;
 mod tasks;
 mod theme;

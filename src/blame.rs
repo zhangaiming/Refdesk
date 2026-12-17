@@ -51,10 +51,9 @@ impl BlameWindow {
             aligned: None,
             count: data.lines.len(),
         };
-        let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
         ui.horizontal(|ui| {
             ui.strong(format!("{} 行", data.lines.len()));
-            if ui.small_button("搜索 (Ctrl+F)").clicked() || find {
+            if ui.small_button("搜索 (Ctrl+F)").clicked() {
                 self.interaction.open_find(&contents, Column::Left);
             }
             ui.weak("点击版本查看提交详情");
@@ -63,7 +62,14 @@ impl BlameWindow {
                 ui.add(egui::Label::new(&data.commits[index].summary).truncate());
             }
         });
-        let jump = self.interaction.toolbar(ui, &contents);
+        let line_jump = self.interaction.go_to_line(ui, [data.lines.len(), 0]);
+        let mut jump = self.interaction.toolbar(ui, &contents);
+        if let Some((side, number)) = line_jump {
+            let index = number - 1;
+            self.interaction
+                .select_line(side, index, &data.lines[index]);
+            jump = Some(index);
+        }
         let mut target = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.spacing_mut().interact_size.y = 22.0;
@@ -86,16 +92,20 @@ impl BlameWindow {
                     ui.cursor().min,
                     Vec2::new(ui.available_width(), 22.0),
                 );
-                if row == 0
-                    || (owner.is_some() && owner == self.selected)
-                    || ui.rect_contains_pointer(rect)
-                {
+                let selected = (owner.is_some() && owner == self.selected)
+                    || self.interaction.selection.is_some_and(|s| {
+                        index == Some(s.start.row)
+                            && s.start.row == s.end.row
+                            && s.start.character == 0
+                            && s.end.character == data.lines[s.start.row].chars().count()
+                    });
+                if row == 0 || selected || ui.rect_contains_pointer(rect) {
                     ui.painter().rect_filled(
                         rect,
                         0.0,
                         if row == 0 {
                             colors.chrome
-                        } else if owner.is_some() && owner == self.selected {
+                        } else if selected {
                             colors.selection
                         } else {
                             colors.hover
@@ -201,17 +211,6 @@ impl BlameWindow {
         if !ui.input(|i| i.pointer.primary_down()) {
             self.interaction.dragging = false;
         }
-        if ui.input_mut(|i| {
-            i.events.contains(&egui::Event::Copy)
-                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
-        }) && !ui.ctx().output(|o| {
-            o.commands
-                .iter()
-                .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
-        }) && let Some(selection) = self.interaction.selection
-        {
-            ui.ctx().copy_text(contents.selected(selection));
-        }
         target
     }
 }
@@ -279,6 +278,72 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_g_in_blame_selects_the_requested_line() {
+        use egui::{Event, Key, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        for theme in theme::Theme::load(dir.path()) {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let mut view = BlameWindow::new(1, "test.txt", &Version::Worktree);
+            view.result = Some(Ok(Blame {
+                lines: (1..=100).map(|n| format!("source {n}")).collect(),
+                syntax: None,
+                owners: vec![None; 100],
+                commits: vec![],
+            }));
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(850., 300.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            view.rows(ui);
+                        });
+                    },
+                )
+            };
+            let key = |key, modifiers| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            frame(vec![]);
+            frame(vec![key(Key::G, Modifiers::COMMAND)]);
+            frame(vec![Event::Text("101".into())]);
+            let invalid = frame(vec![key(Key::Enter, Modifiers::NONE)]);
+            assert!(invalid.shapes.iter().any(
+                |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text.contains("请输入"))
+            ));
+            let canceled = frame(vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(
+                !canceled.shapes.iter().any(
+                    |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text=="转到行")
+                )
+            );
+            frame(vec![key(Key::G, Modifiers::COMMAND)]);
+            frame(vec![Event::Text("100".into())]);
+            frame(vec![key(Key::Enter, Modifiers::NONE)]);
+            let output = frame(vec![Event::Copy]);
+            assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text=="source 100" && s.clip_rect.contains(t.pos))));
+            assert!(
+                output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c,egui::OutputCommand::CopyText(text) if text=="source 100"))
+            );
+        }
+    }
 
     #[test]
     fn blame_search_and_copy_use_only_source_text() {

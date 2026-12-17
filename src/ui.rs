@@ -1140,6 +1140,7 @@ impl Desk {
                 add.context_menu(|ui| self.repository_menu_options(ui, ctx));
             });
         });
+        let query = crate::shortcuts::filter(ui, crate::layout::Pane::Repositories, "筛选仓库…");
         let splitter_id = ui.id().with("repository-splitter");
         let reveal_id = splitter_id.with("reveal-repository");
         let reveal = ui.data_mut(|data| data.remove_temp::<PathBuf>(reveal_id));
@@ -1157,6 +1158,11 @@ impl Desk {
                     }
                 }
                 for (index, row) in repositories.iter().enumerate() {
+                    if !query.is_empty()
+                        && !row.path.to_string_lossy().to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
                     ui.add_space(group_spacing(index, row.depth));
                     let path = &row.path;
                     let available = row.submodule != Some(false);

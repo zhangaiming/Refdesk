@@ -158,6 +158,15 @@
 - [x] 自动测试覆盖父目录去重、终端目录参数、外部规则优先级和中途缺失一个文件时其余两个比较快照的内容。外部程序使用测试进程代替，未逐一启动编辑器、终端或真实 diff 工具。未在 macOS 实机验收。
 - [x] Rust/Cargo 1.100.1 x64 MSVC，Git 2.53.0.windows.1。通过 `cargo fmt --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、`cargo test --release --locked`、`cargo build --release --locked` 和 `openspec validate apply-file-actions-to-selection --strict`。142 项单元测试与两项集成测试通过，跳过一项 Windows 回收站测试。依赖 epaint 保留已有浮点类型推断警告。
 
+## 窗格快捷键
+
+- [x] Windows Release 的 egui 亮暗主题测试覆盖窗格焦点、输入框复制、Esc 清空、弹窗屏蔽和路径历史层级。快捷键测试核对八个窗格组合键、F6 和 Shift+F6、文本差异和追溯的查找、全选和复制。
+- [x] 临时仓库测试核对多选文件的完整及相对路径、暂存、Ctrl+Shift+T 取消暂存和 Ctrl+Shift+L 打开追溯。未逐项手动复核桌面快捷键。
+
+## 按行号跳转
+
+- [x] Windows Release 的 egui 亮暗主题测试覆盖 Ctrl+G 输入、追溯末行定位与复制、越界提示、Esc 取消，以及文本差异普通模式和「仅显示变更」下的定位。单元测试核对插入行前后两侧行号和相邻变更块位置。未手动复核桌面窗口。
+
 ## 文件逐行追溯
 
 - [x] 内置亮暗主题的 egui 测试模拟单击、跨行拖选、复制事件和右键菜单，核对包含中文的剪贴板输出指令，并验证 Ctrl+F 预填选区首行、输入替换和 Enter 跳转。

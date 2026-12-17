@@ -174,16 +174,31 @@ pub(crate) fn panel(ui: &mut egui::Ui) -> bool {
         }
         title.double_clicked()
     });
+    let query = crate::shortcuts::filter(ui, crate::layout::Pane::Output, "筛选命令、仓库或输出…");
     let entries: Vec<_> = ENTRIES
         .lock()
         .unwrap()
         .iter()
         .rev()
         .filter(|e| !writes || !e.read_only)
+        .filter(|e| {
+            query.is_empty()
+                || [&e.command, &e.repo, &e.result]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+        })
         .cloned()
         .collect();
     if entries.is_empty() {
         ui.weak("暂无命令记录");
+    }
+    let selection = ui.id().with("output-selection");
+    let selected = ui.data(|d| d.get_temp::<u64>(selection));
+    if crate::shortcuts::copy(ui, crate::layout::Pane::Output)
+        && let Some(entry) = entries.iter().find(|e| Some(e.id) == selected)
+    {
+        ui.ctx()
+            .copy_text(format!("{}\n{}", entry.command, entry.result));
     }
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -202,13 +217,21 @@ pub(crate) fn panel(ui: &mut egui::Ui) -> bool {
                 let header =
                     egui::RichText::new(format!("{}　{}　{}　{}", e.time, name, result, e.command))
                         .color(color);
-                egui::CollapsingHeader::new(header)
+                let header = if selected == Some(e.id) {
+                    header.background_color(colors.selection)
+                } else {
+                    header
+                };
+                let response = egui::CollapsingHeader::new(header)
                     .id_salt(e.id)
                     .show(ui, |ui| {
                         ui.weak(e.repo.as_ref());
                         ui.monospace(e.command.as_ref());
                         ui.monospace(e.result.as_ref());
                     });
+                if response.header_response.clicked() {
+                    ui.data_mut(|d| d.insert_temp(selection, e.id));
+                }
             }
         });
     hide

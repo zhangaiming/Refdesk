@@ -1,6 +1,7 @@
 use crate::builtin_diff::{Column, Side};
 use crate::diff::{TextChanges, TextDocument};
 use crate::git::Version;
+use crate::{layout::Pane, shortcuts};
 use eframe::egui::{self, Rect, Sense, pos2};
 use std::ops::Range;
 
@@ -168,13 +169,110 @@ pub(super) struct Find {
 
 #[derive(Default)]
 pub(super) struct Interaction {
+    goto: Option<LinePrompt>,
     pub selection: Option<Selection>,
     pub dragging: bool,
     pub find: Find,
     find_new: bool,
 }
+
+struct LinePrompt {
+    column: Column,
+    input: String,
+    invalid: bool,
+}
+
 impl Interaction {
+    pub fn go_to_line(
+        &mut self,
+        ui: &mut egui::Ui,
+        lengths: [usize; 2],
+    ) -> Option<(Column, usize)> {
+        let open = shortcuts::go_to(ui);
+        if open {
+            shortcuts::activate(ui, Pane::Diff);
+            self.find.side = None;
+            let column = self
+                .selection
+                .map(|s| s.side)
+                .filter(|side| lengths[side.index()] > 0)
+                .unwrap_or(if lengths[1] > 0 {
+                    Column::Right
+                } else {
+                    Column::Left
+                });
+            self.goto = Some(LinePrompt {
+                column,
+                input: String::new(),
+                invalid: false,
+            });
+        }
+        let prompt = self.goto.as_mut()?;
+        if shortcuts::escape(ui, Pane::Diff) {
+            self.goto = None;
+            return None;
+        }
+        let mut result = None;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.label("转到行");
+            let switch = !lengths.contains(&0)
+                && (ui
+                    .selectable_value(&mut prompt.column, Column::Left, "左侧")
+                    .clicked()
+                    | ui.selectable_value(&mut prompt.column, Column::Right, "右侧")
+                        .clicked());
+            let max = lengths[prompt.column.index()];
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut prompt.input)
+                    .desired_width(80.)
+                    .hint_text(format!("1–{max}")),
+            );
+            if open || switch {
+                field.request_focus();
+            }
+            if field.changed() {
+                prompt.invalid = false;
+            }
+            if ui.small_button("跳转").clicked()
+                || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
+                if let Ok(n) = prompt.input.trim().parse::<usize>()
+                    && (1..=max).contains(&n)
+                {
+                    result = Some((prompt.column, n));
+                } else {
+                    prompt.invalid = true;
+                    field.request_focus();
+                }
+            }
+            close = ui.small_button("取消").clicked();
+            if prompt.invalid {
+                ui.colored_label(
+                    crate::theme::palette(ui.ctx()).warning,
+                    format!("请输入 1–{max} 的行号"),
+                );
+            }
+        });
+        if close || result.is_some() {
+            self.goto = None;
+        }
+        result
+    }
+
+    pub fn select_line(&mut self, side: Column, row: usize, text: &str) {
+        self.selection = Some(Selection {
+            side,
+            start: Point { row, character: 0 },
+            end: Point {
+                row,
+                character: text.chars().count(),
+            },
+        });
+        self.dragging = false;
+    }
     pub fn open_find(&mut self, contents: &Contents<'_>, column: Column) {
+        self.goto = None;
         self.find.side = Some(column);
         if let Some(sel) = self
             .selection
@@ -193,6 +291,47 @@ impl Interaction {
 
     pub fn toolbar(&mut self, ui: &mut egui::Ui, contents: &Contents<'_>) -> Option<usize> {
         let mut search_jump = None;
+        let column = self
+            .selection
+            .map(|s| s.side)
+            .or(self.find.side)
+            .unwrap_or_else(|| match contents.source {
+                Source::Diff(sides) if sides[1].ready().is_some_and(|d| !d.lines.is_empty()) => {
+                    Column::Right
+                }
+                _ => Column::Left,
+            });
+        if shortcuts::find(ui, Pane::Diff) {
+            self.open_find(contents, column);
+        }
+        if !shortcuts::editing(ui)
+            && shortcuts::key(ui, Pane::Diff, egui::Modifiers::COMMAND, egui::Key::A)
+        {
+            let mut rows = (0..contents.count)
+                .filter_map(|row| contents.line(column, row).map(|(_, text)| (row, text)));
+            if let Some(first) = rows.next() {
+                let (row, text) = rows.next_back().unwrap_or(first);
+                self.selection = Some(Selection {
+                    side: column,
+                    start: Point {
+                        row: first.0,
+                        character: 0,
+                    },
+                    end: Point {
+                        row,
+                        character: text.chars().count(),
+                    },
+                });
+            }
+        }
+        if shortcuts::copy(ui, Pane::Diff)
+            && let Some(sel) = self.selection.filter(|s| s.start != s.end)
+        {
+            ui.ctx().copy_text(contents.selected(sel));
+        }
+        if self.find.side.is_some() && shortcuts::escape(ui, Pane::Diff) {
+            self.find.side = None;
+        }
         if let Some(column) = self.find.side {
             ui.horizontal(|ui| {
                 let mut editor = egui::TextEdit::singleline(&mut self.find.query)
@@ -211,8 +350,13 @@ impl Interaction {
                     self.find.focus = false;
                 }
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let previous = ui.small_button("上一项").clicked();
-                let next = ui.small_button("下一项").clicked() || enter;
+                let reverse = enter && ui.input(|i| i.modifiers.shift);
+                let previous = ui.small_button("上一项").clicked()
+                    || reverse
+                    || shortcuts::key(ui, Pane::Diff, egui::Modifiers::SHIFT, egui::Key::F3);
+                let next = ui.small_button("下一项").clicked()
+                    || enter
+                    || shortcuts::key(ui, Pane::Diff, egui::Modifiers::NONE, egui::Key::F3);
                 if field.changed() || next || previous || self.find_new {
                     let anchor = if field.changed() || self.find_new {
                         None
@@ -230,9 +374,7 @@ impl Interaction {
                 if self.find.missing {
                     ui.label("未找到");
                 }
-                if ui.small_button("关闭").clicked()
-                    || (field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
-                {
+                if ui.small_button("关闭").clicked() {
                     self.find.side = None;
                 }
             });
@@ -305,17 +447,7 @@ impl Interaction {
                         a != b && (a.row..=b.row).contains(&index)
                     })))
         {
-            self.selection = Some(Selection {
-                side: column,
-                start: Point {
-                    row: index,
-                    character: 0,
-                },
-                end: Point {
-                    row: index,
-                    character: galley.end().ccursor.index,
-                },
-            });
+            self.select_line(column, index, entry.1);
         }
         if let Some(range) = self
             .selection
@@ -346,13 +478,6 @@ impl Interaction {
         let selected = self
             .selection
             .filter(|s| s.side == column && s.start != s.end);
-        if !blame
-            && response.has_focus()
-            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-            && let Some(sel) = selected
-        {
-            ui.ctx().copy_text(contents.selected(sel));
-        }
         response.context_menu(|ui| {
             if blame && ui.button("复制整行").clicked() {
                 ui.ctx().copy_text(entry.1.to_owned());
@@ -441,6 +566,62 @@ fn line_excerpt(path: &str, version: &Version, first: usize, last: usize, text: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_and_blame_share_find_navigation_select_all_and_copy() {
+        use egui::{Event, Key, Modifiers};
+        let doc = TextDocument::parse("one 猫\ntwo 猫\n".as_bytes()).unwrap();
+        let sides = [Side::Absent, Side::Ready(&doc)];
+        for source in [Source::Diff(&sides), Source::Blame(&doc.lines)] {
+            let contents = Contents {
+                source,
+                aligned: None,
+                count: 2,
+            };
+            let mut interaction = Interaction::default();
+            let ctx = egui::Context::default();
+            let mut frame = |events| {
+                let mut jump = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            jump = interaction.toolbar(ui, &contents);
+                        });
+                    },
+                );
+                (jump, output.platform_output.commands)
+            };
+            let press = |key, modifiers| {
+                [true, false]
+                    .into_iter()
+                    .map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        modifiers,
+                        pressed,
+                        repeat: false,
+                    })
+                    .collect()
+            };
+            frame(press(Key::F, Modifiers::COMMAND));
+            assert_eq!(frame(vec![Event::Text("猫".into())]).0, Some(0));
+            assert_eq!(frame(press(Key::F3, Modifiers::NONE)).0, Some(1));
+            assert_eq!(frame(press(Key::F3, Modifiers::SHIFT)).0, Some(0));
+            frame(press(Key::Escape, Modifiers::NONE));
+            frame(vec![]);
+            frame(press(Key::A, Modifiers::COMMAND));
+            assert!(
+                frame(vec![Event::Copy])
+                    .1
+                    .iter()
+                    .any(|c| matches!(c,egui::OutputCommand::CopyText(s) if s=="one 猫\ntwo 猫"))
+            );
+        }
+    }
 
     #[test]
     fn line_excerpt_labels_only_non_worktree_sources() {

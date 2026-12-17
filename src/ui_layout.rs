@@ -184,6 +184,34 @@ impl Desk {
 
     pub(crate) fn workspace(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        crate::shortcuts::begin(
+            ui,
+            &self.settings.layout.root,
+            self.browser.log.is_some(),
+            self.dialog.is_some()
+                || self.updater.visible()
+                || self.show_full_line.is_some()
+                || self.tools_open
+                || self.arranging_layout,
+        );
+        if crate::shortcuts::workspace_ready(ui) {
+            use egui::{Key, Modifiers};
+            if let Some(pane) = crate::shortcuts::pane_switch(ui) {
+                if let Some(id) = ui.memory(|m| m.focused()) {
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                }
+                self.reveal_pane(pane);
+                crate::shortcuts::activate(ui, pane);
+                if pane == Pane::Files {
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("focus-files-by-key"), true));
+                }
+            } else if crate::shortcuts::pressed(ui, Modifiers::COMMAND, Key::K) {
+                self.focus_worktree_commit(&ctx);
+                crate::shortcuts::activate(ui, Pane::Commit);
+            } else if crate::shortcuts::pressed(ui, Modifiers::COMMAND, Key::O) {
+                self.choose_repository(&ctx);
+            }
+        }
         if !self.settings.layout.root.has(Pane::History) {
             ui.horizontal(|ui| {
                 if ui.button("工作树").clicked() {
@@ -233,6 +261,25 @@ impl Desk {
     }
 
     pub(crate) fn draw_pane(&mut self, ui: &mut egui::Ui, pane: Pane, ctx: &egui::Context) {
+        crate::shortcuts::track(ui, pane, ui.max_rect());
+        if crate::shortcuts::active(ui, pane) {
+            let edge = ui.max_rect().left_top() + egui::vec2(1., 0.);
+            ui.painter().vline(
+                edge.x,
+                edge.y..=edge.y + 18.,
+                egui::Stroke::new(2.0_f32, theme::palette(ctx).accent),
+            );
+            if self.can_toggle_pane(pane)
+                && crate::shortcuts::pressed(
+                    ui,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::F4,
+                )
+            {
+                self.apply_layout_action(LayoutAction::Toggle(pane));
+                return;
+            }
+        }
         crate::ui::view_menu(ui, |ui| {
             if pane == Pane::Files {
                 if self.browser.options.display_menu(ui) {
@@ -264,6 +311,43 @@ impl Desk {
                 if crate::command_history::panel(ui) {
                     self.toggle_output();
                 }
+            }
+        }
+        if matches!(
+            pane,
+            Pane::Repositories | Pane::Directories | Pane::History | Pane::Commit | Pane::Branches
+        ) && crate::shortcuts::copy(ui, pane)
+        {
+            let text = match pane {
+                Pane::Repositories => self.active.as_ref().map(|p| p.display().to_string()),
+                Pane::Directories => Some(if self.browser.folder.is_empty() {
+                    ".".into()
+                } else {
+                    self.browser.folder.clone()
+                }),
+                Pane::History | Pane::Commit => match &self.selection {
+                    crate::app::Selection::Commit { right, .. } => Some(right.id.clone()),
+                    _ => None,
+                },
+                Pane::Branches => self.state().and_then(|s| {
+                    let history = s.history_info()?;
+                    let checks = s.filter.checks();
+                    Some(if checks.contains("HEAD") {
+                        history.branch.clone()
+                    } else {
+                        history
+                            .refs
+                            .iter()
+                            .filter(|r| checks.contains(&r.name))
+                            .map(|r| r.label())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                }),
+                _ => None,
+            };
+            if let Some(text) = text.filter(|s| !s.is_empty()) {
+                ctx.copy_text(text);
             }
         }
     }
