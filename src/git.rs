@@ -1416,7 +1416,9 @@ pub(crate) fn browse_files(
 
 pub(crate) const PATH_LOG_PAGE: usize = 100;
 
+mod blame;
 mod path_history;
+pub(crate) use blame::{Blame, blame, blame_history};
 pub(crate) use path_history::{PathCommit, path_details, path_log};
 
 pub(crate) fn path_log_head(root: &Path) -> Result<Option<String>> {
@@ -3033,6 +3035,54 @@ mod tests {
         git(&["config", "user.name", "Refdesk test"])?;
         git(&["config", "user.email", "test@example.invalid"])?;
         git(&["config", "core.autocrlf", "false"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn blame_distinguishes_index_worktree_and_history_across_renames() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        log_fixture(root)?;
+        let git = |args: &[&str]| checked(output(root, args, false)?);
+        let old = "旧 [1].txt";
+        let path = "new file.txt";
+        std::fs::write(root.join(old), "first\nsecond\nthird\n")?;
+        assert!(
+            blame(root, old, &Version::Worktree, None)?
+                .commits
+                .is_empty()
+        );
+        git(&["add", old])?;
+        git(&["commit", "-m", "original"])?;
+        let first = path_log_head(root)?.unwrap();
+        git(&["mv", old, path])?;
+        git(&["commit", "-m", "rename"])?;
+        std::fs::write(root.join(path), "first\nchanged\nthird\n")?;
+        git(&["commit", "-am", "change middle"])?;
+        let second = path_log_head(root)?.unwrap();
+        git(&["commit", "--allow-empty", "-m", "omitted from file history"])?;
+        let omitted = path_log_head(root)?.unwrap();
+        assert_eq!(blame_history(root, &omitted, path)?[0].commit.id, omitted);
+        std::fs::write(root.join(path), "first\nstaged\nthird\n")?;
+        git(&["add", path])?;
+        std::fs::write(root.join(path), "first\nchanged\nlocal")?;
+        let history = blame(root, path, &Version::Commit(second.clone()), None)?;
+        let original = &history.commits[history.owners[0].unwrap()];
+        assert_eq!(original.id, first);
+        assert_eq!(original.path, old);
+        let rows = blame_history(root, &original.id, &original.path)?;
+        assert_eq!(rows[0].commit.id, first);
+        assert_eq!(history.owners[0], history.owners[2]);
+        assert_eq!(history.commits[history.owners[1].unwrap()].id, second);
+        let staged = blame(root, path, &Version::Index, None)?;
+        assert_eq!(staged.lines[1], "staged");
+        assert_eq!(staged.owners[1], None);
+        let disk = blame(root, path, &Version::Worktree, None)?;
+        assert_eq!(disk.lines[2], "local");
+        assert_eq!(disk.owners[2], None);
+        assert_eq!(disk.commits[disk.owners[1].unwrap()].id, second);
+        std::fs::write(root.join(path), b"a\0b")?;
+        assert!(blame(root, path, &Version::Worktree, None).is_err());
         Ok(())
     }
 

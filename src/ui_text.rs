@@ -271,7 +271,7 @@ impl TextView {
             |r| r.indices.len(),
         );
         let contents = Contents {
-            sides: &sides,
+            source: crate::diff_selection::Source::Diff(&sides),
             aligned: changes.zip(rows).map(|(c, r)| (c, r.indices.as_slice())),
             count,
         };
@@ -482,7 +482,7 @@ fn code(
     (origin, galley)
 }
 
-fn code_layout(
+pub(crate) fn code_layout(
     text: &str,
     colors: &Palette,
     syntax: &[Span],

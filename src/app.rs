@@ -46,6 +46,7 @@ enum Event {
     ),
     PathDetails(u64, Outcome<(Details, Vec<String>)>),
     PathLog(u64, Outcome<(Option<String>, Vec<git::PathCommit>)>),
+    Blame(u64, Outcome<git::Blame>),
     Added(Outcome<Vec<PathBuf>>, bool),
     History(PathBuf, u64, Result<Option<HistoryView>>),
     HistorySearch(u64, u64, Outcome<SearchPage>),
@@ -1991,7 +1992,7 @@ impl Desk {
             Selection::Commit { right, .. } => Some(right.id.clone()),
             Selection::Worktree => None,
         };
-        self.show_path_log_at(ctx, path, directory, revision);
+        self.show_path_log_at(ctx, path, directory, revision, false);
     }
 
     pub(crate) fn show_history_file_log(
@@ -2006,24 +2007,55 @@ impl Desk {
             .as_ref()
             .and_then(|l| l.selected.map(|i| l.rows[i].commit.id.clone()))
         {
-            self.show_path_log_at(ctx, path, directory, Some(id));
+            self.show_path_log_at(ctx, path, directory, Some(id), false);
         }
     }
 
-    fn show_path_log_at(
+    pub(crate) fn start_blame(
+        &mut self,
+        ctx: &egui::Context,
+        pair: Compare,
+        old_path: Option<String>,
+    ) {
+        let Some(root) = self.active.clone() else {
+            return;
+        };
+        let (path, version) = if pair.right == git::Version::Empty {
+            (pair.left_path, pair.left)
+        } else {
+            (pair.right_path, pair.right)
+        };
+        let request = self.next();
+        self.browser.blame = Some(crate::blame::BlameWindow::new(request, &path, &version));
+        self.submit(
+            ctx,
+            Work::Latest(ReadKind::Blame, &root.clone(), request),
+            move || {
+                Event::Blame(
+                    request,
+                    readable(git::blame(&root, &path, &version, old_path.as_deref())),
+                )
+            },
+        );
+    }
+
+    pub(crate) fn show_path_log_at(
         &mut self,
         ctx: &egui::Context,
         path: String,
         directory: bool,
         revision: Option<String>,
+        pin_revision: bool,
     ) {
-        self.browser.log = Some(crate::path_history::PathLog::new(
+        let mut log = crate::path_history::PathLog::new(
             path,
             directory,
             revision,
             self.settings.changes_only,
             self.browser.options,
-        ));
+        );
+        log.pin_revision = pin_revision;
+        self.browser.log = Some(log);
         self.more_path_log(ctx);
     }
 
@@ -2040,6 +2072,7 @@ impl Desk {
         log.busy = true;
         let path = log.path.clone();
         let directory = log.directory;
+        let pin_revision = log.pin_revision;
         let skip = log.rows.len();
         self.submit(
             ctx,
@@ -2052,7 +2085,9 @@ impl Desk {
                             Some(id) => Some(id),
                             None => git::path_log_head(&root)?,
                         };
-                        let rows = if let Some(id) = &revision {
+                        let rows = if pin_revision && let Some(id) = &revision {
+                            git::blame_history(&root, id, &path)?
+                        } else if let Some(id) = &revision {
                             git::path_log(&root, id, &path, directory, skip)?
                         } else {
                             Vec::new()
@@ -2787,6 +2822,13 @@ impl Desk {
                         self.browser.catalog = Some(result.map(Arc::new));
                         self.browser.invalidate();
                         self.select_first_browse_file(ctx);
+                    }
+                }
+                Event::Blame(request, result) => {
+                    if let Some(view) = &mut self.browser.blame
+                        && view.request == request
+                    {
+                        view.result = Some(result);
                     }
                 }
                 Event::PathLog(request, result) => {

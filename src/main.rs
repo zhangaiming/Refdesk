@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod blame;
 mod builtin_diff;
 mod command_history;
 mod desktop;

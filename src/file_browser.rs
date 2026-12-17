@@ -350,6 +350,7 @@ pub(crate) struct Browser {
     pub rendered_request: u64,
     pub result: Option<Arc<SearchResult>>,
     pub log: Option<PathLog>,
+    pub blame: Option<crate::blame::BlameWindow>,
 }
 impl Browser {
     pub fn set_folder(&mut self, folder: String) {
@@ -984,6 +985,7 @@ mod tests {
                         desk.draw_pane(ui, preview_pane.get(), ctx);
                     });
                     desk.path_log_window(ctx);
+                    desk.blame_window(ctx);
                 },
             );
             for command in &output.platform_output.commands {
@@ -1412,6 +1414,56 @@ mod tests {
                 );
                 click(&mut desk, name, PointerButton::Primary);
             }
+        }
+        let original = crate::git::fixture_command(root)
+            .args(["rev-parse", "HEAD~1"])
+            .output()?;
+        let id = String::from_utf8(original.stdout)?;
+        for theme in ["cool-light", "warm-dark"] {
+            themes.iter().find(|t| t.id == theme).unwrap().apply(&ctx);
+            let name = find(&mut desk, "notes.txt", true);
+            click(&mut desk, name, PointerButton::Secondary);
+            let item = find(&mut desk, "逐行追溯 (Blame)", false);
+            click(&mut desk, item, PointerButton::Primary);
+            let link = find(&mut desk, &id[..8], false);
+            click(&mut desk, link, PointerButton::Primary);
+            find(&mut desk, "提交详情", false);
+            let start = Instant::now();
+            loop {
+                frame(&mut desk, vec![]);
+                let log = desk.browser.log.as_ref().unwrap();
+                if let Some(Ok(details)) = &log.details {
+                    assert_eq!(log.rows[log.selected.unwrap()].commit.id, id.trim());
+                    assert_eq!(details.message.trim(), "Add notes");
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(6));
+            }
+            // Exercise the desktop viewport branch as well as the embedded test renderer.
+            ctx.set_embed_viewports(false);
+            egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+                assert_eq!(viewport.ids.parent, egui::ViewportId::ROOT);
+                assert_ne!(viewport.ids.this, viewport.ids.parent);
+                assert_eq!(viewport.builder.resizable, Some(true));
+                let mut input = egui::RawInput {
+                    viewport_id: viewport.ids.this,
+                    ..Default::default()
+                };
+                let child = input.viewports.entry(viewport.ids.this).or_default();
+                child.parent = Some(viewport.ids.parent);
+                child.outer_rect = Some(egui::Rect::from_min_size(
+                    egui::pos2(1200.0, 40.0),
+                    egui::vec2(970.0, 580.0),
+                ));
+                child.events.push(egui::ViewportEvent::Close);
+                let _ = ctx.run(input, |ctx| (viewport.viewport_ui_cb)(ctx));
+            });
+            frame(&mut desk, vec![]);
+            assert!(desk.browser.blame.is_none());
+            assert!(desk.browser.log.is_some());
+            ctx.set_embed_viewports(true);
+            desk.browser.log = None;
+            frame(&mut desk, vec![]);
         }
         let name = find(&mut desk, "notes.txt", true);
         click(&mut desk, name, PointerButton::Secondary);

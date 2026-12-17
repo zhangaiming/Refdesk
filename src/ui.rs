@@ -861,6 +861,7 @@ impl eframe::App for Desk {
         self.dialogs(ctx);
         self.update_dialog(ctx);
         self.path_log_window(ctx);
+        self.blame_window(ctx);
         self.report_frame(ctx);
         self.request_operation_followups(ctx);
         #[cfg(target_os = "macos")]

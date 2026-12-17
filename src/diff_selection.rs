@@ -40,8 +40,13 @@ impl Selection {
     }
 }
 
+pub(super) enum Source<'a> {
+    Diff(&'a [Side<&'a TextDocument>; 2]),
+    Blame(&'a [String]),
+}
+
 pub(super) struct Contents<'a> {
-    pub sides: &'a [Side<&'a TextDocument>; 2],
+    pub source: Source<'a>,
     pub aligned: Option<(&'a TextChanges, &'a [usize])>,
     pub count: usize,
 }
@@ -56,7 +61,11 @@ impl Contents<'_> {
             }?;
             Some((*number, text))
         } else {
-            Some((row + 1, self.sides[side.index()].ready()?.lines.get(row)?))
+            let lines = match self.source {
+                Source::Diff(sides) => &sides[side.index()].ready()?.lines[..],
+                Source::Blame(lines) => lines,
+            };
+            Some((row + 1, lines.get(row)?))
         }
     }
     pub fn selected(&self, selection: Selection) -> String {
@@ -165,17 +174,40 @@ pub(super) struct Interaction {
     find_new: bool,
 }
 impl Interaction {
+    pub fn open_find(&mut self, contents: &Contents<'_>, column: Column) {
+        self.find.side = Some(column);
+        if let Some(sel) = self
+            .selection
+            .filter(|s| s.side == column && s.start != s.end)
+        {
+            self.find.query = contents
+                .selected(sel)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        }
+        self.find.focus = true;
+        self.find_new = true;
+    }
+
     pub fn toolbar(&mut self, ui: &mut egui::Ui, contents: &Contents<'_>) -> Option<usize> {
         let mut search_jump = None;
         if let Some(column) = self.find.side {
             ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.find.query)
-                        .hint_text("查找文本")
-                        .desired_width(150.),
-                );
+                let mut editor = egui::TextEdit::singleline(&mut self.find.query)
+                    .hint_text("查找文本")
+                    .desired_width(150.)
+                    .show(ui);
+                let field = editor.response;
                 if self.find.focus {
                     field.request_focus();
+                    let range = egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        editor.galley.end().ccursor,
+                    );
+                    editor.state.cursor.set_char_range(Some(range));
+                    editor.state.store(ui.ctx(), field.id);
                     self.find.focus = false;
                 }
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -264,6 +296,27 @@ impl Interaction {
                 selection.end = char_at(pos);
             }
         }
+        let blame = matches!(contents.source, Source::Blame(_));
+        if blame
+            && (response.clicked()
+                || (response.secondary_clicked()
+                    && !self.selection.is_some_and(|s| {
+                        let (a, b) = s.ordered();
+                        a != b && (a.row..=b.row).contains(&index)
+                    })))
+        {
+            self.selection = Some(Selection {
+                side: column,
+                start: Point {
+                    row: index,
+                    character: 0,
+                },
+                end: Point {
+                    row: index,
+                    character: galley.end().ccursor.index,
+                },
+            });
+        }
         if let Some(range) = self
             .selection
             .and_then(|s| s.range(column, index, galley.end().ccursor.index))
@@ -293,13 +346,18 @@ impl Interaction {
         let selected = self
             .selection
             .filter(|s| s.side == column && s.start != s.end);
-        if response.has_focus()
+        if !blame
+            && response.has_focus()
             && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
             && let Some(sel) = selected
         {
             ui.ctx().copy_text(contents.selected(sel));
         }
         response.context_menu(|ui| {
+            if blame && ui.button("复制整行").clicked() {
+                ui.ctx().copy_text(entry.1.to_owned());
+                ui.close_menu();
+            }
             if ui
                 .add_enabled(selected.is_some(), egui::Button::new("复制"))
                 .clicked()
@@ -330,26 +388,24 @@ impl Interaction {
                 ui.close_menu();
             }
             if ui.button("复制全部").clicked() {
-                if let Some(doc) = contents.sides[column.index()].ready() {
-                    ui.ctx().copy_text(doc.text.clone());
+                match contents.source {
+                    Source::Diff(sides) => {
+                        if let Some(doc) = sides[column.index()].ready() {
+                            ui.ctx().copy_text(doc.text.clone());
+                        }
+                    }
+                    Source::Blame(lines) => ui.ctx().copy_text(lines.join("\n")),
                 }
                 ui.close_menu();
             }
             if ui.button("搜索").clicked() {
-                self.find.side = Some(column);
-                self.find.query = selected
-                    .map(|sel| contents.selected(sel))
-                    .unwrap_or_default()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-                self.find.focus = true;
-                self.find_new = true;
+                self.open_find(contents, column);
                 ui.close_menu();
             }
         });
-        response.on_hover_text("拖选文本，双击查看完整行");
+        if !blame {
+            response.on_hover_text("拖选文本，双击查看完整行");
+        }
         open_line
     }
 }
@@ -428,7 +484,7 @@ mod tests {
         };
         let sides = [Side::Ready(&doc), Side::Absent];
         let content = Contents {
-            sides: &sides,
+            source: Source::Diff(&sides),
             aligned: Some((&changes, &[1, 3])),
             count: 2,
         };

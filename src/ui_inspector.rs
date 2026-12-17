@@ -1222,6 +1222,7 @@ impl Desk {
             launches,
             folder_choice,
             log_path,
+            blame,
             chosen,
             operation,
             merge_workbook,
@@ -1244,6 +1245,9 @@ impl Desk {
             } else {
                 self.browser.set_folder(folder);
             }
+        }
+        if let Some((pair, old_path)) = blame {
+            self.start_blame(ctx, pair, old_path);
         }
         if let Some((path, dir)) = log_path {
             if history {
@@ -1613,6 +1617,7 @@ pub(crate) struct FileActions {
     launches: Vec<FileOpen>,
     pub folder_choice: Option<String>,
     log_path: Option<(String, bool)>,
+    blame: Option<(crate::git::Compare, Option<String>)>,
     pub chosen: Option<Change>,
     operation: Option<Operation>,
     merge_workbook: Option<(String, ConflictStages)>,
@@ -1866,6 +1871,7 @@ impl FileRows<'_> {
         let files = listing.files.as_slice();
         let mut directory_menu = DirectoryMenu::new(root);
         let mut log_path = None;
+        let mut blame = None;
         let mut launches = Vec::new();
         let mut folder_choice = None;
         let mut chosen = None;
@@ -2384,6 +2390,19 @@ impl FileRows<'_> {
                                 log_path = Some((file.path.clone(), false));
                                 ui.close_menu();
                             }
+                            if !file.is_gitlink()
+                                && !file.path.ends_with('/')
+                                && ui
+                                    .button("逐行追溯 (Blame)")
+                                    .on_hover_text("查看此文件每一行的提交、作者和日期")
+                                    .clicked()
+                            {
+                                blame = Some((
+                                    crate::git::compare(file, details, head),
+                                    file.old_path.clone(),
+                                ));
+                                ui.close_menu();
+                            }
                             if !directory.is_empty() {
                                 ui.menu_button(format!("目录 · {directory}"), |ui| {
                                     if ui.button("仅显示此目录").clicked() {
@@ -2548,6 +2567,7 @@ impl FileRows<'_> {
             launches,
             folder_choice,
             log_path,
+            blame,
             chosen,
             operation,
             merge_workbook,
