@@ -95,7 +95,7 @@ fn in_folder(path: &str, folder: &str, recursive: bool) -> bool {
 pub(crate) enum FileQuery {
     Empty,
     Fuzzy {
-        filename_query: bool,
+        filename_query: Option<String>,
         atom: Atom,
         matcher: Box<Matcher>,
         buffer: Vec<char>,
@@ -110,7 +110,7 @@ impl FileQuery {
         if !options.regex {
             let needle = query.trim().replace('\\', "/");
             return Ok(Self::Fuzzy {
-                filename_query: !needle.contains('/'),
+                filename_query: (!needle.contains('/')).then(|| needle.to_lowercase()),
                 atom: Atom::new(
                     &needle,
                     CaseMatching::Ignore,
@@ -136,7 +136,7 @@ impl FileQuery {
                 buffer,
                 filename_query,
             } => {
-                if *filename_query {
+                if filename_query.is_some() {
                     let name = path.rsplit('/').next().unwrap_or(path);
                     if let Some(score) = atom.score(Utf32Str::new(name, buffer), matcher) {
                         return Some((true, score));
@@ -274,7 +274,21 @@ impl Paths {
                             _ => true,
                         })
             })
-            .filter_map(|file| query.score(&file.path).map(|score| (score, file)))
+            .filter_map(|file| {
+                let score = query.score(&file.path)?;
+                let exact = match &*query {
+                    FileQuery::Fuzzy {
+                        filename_query: Some(needle),
+                        ..
+                    } if score.0 => {
+                        let name = file.path.rsplit('/').next()?;
+                        name.eq_ignore_ascii_case(needle)
+                            || (!name.is_ascii() && name.to_lowercase() == *needle)
+                    }
+                    _ => false,
+                };
+                Some(((exact, score), file))
+            })
             .collect();
         if canceled() {
             return Vec::new();
@@ -283,7 +297,9 @@ impl Paths {
             let field = match sort {
                 Sort::Grouped if !empty => {
                     let secondary = |file: &Change| matches!(file.code, '?' | '=' | '!');
-                    secondary(a).cmp(&secondary(b)).then_with(|| sb.cmp(sa))
+                    sb.0.cmp(&sa.0)
+                        .then_with(|| secondary(a).cmp(&secondary(b)))
+                        .then_with(|| sb.1.cmp(&sa.1))
                 }
                 Sort::Grouped => sb.cmp(sa),
                 Sort::Path => std::cmp::Ordering::Equal,
@@ -2006,6 +2022,47 @@ mod tests {
         find(&mut desk, "未找到匹配的文件", true);
         assert!(desk.file_selection.paths.is_empty());
         assert!(desk.comparison.is_none());
+
+        desk.browser.set_folder(String::new());
+        desk.browser.paths = Some(Arc::new(Paths::new(
+            &[
+                entry("alpha/img_vs.png", 'M'),
+                entry("beta/img_vs.png", 'M'),
+                entry("alpha/img_vs.png.meta", 'M'),
+            ],
+            &[],
+        )));
+        desk.browser.options.fuzzy_sort = Sort::Grouped;
+        desk.browser.options.regex = false;
+        desk.file_query = "img_vs.png".into();
+        for theme in ["cool-light", "warm-dark"] {
+            themes.iter().find(|t| t.id == theme).unwrap().apply(&ctx);
+            find(&mut desk, "img_vs.png.meta", true);
+            let labels = frame(&mut desk, vec![]);
+            let dirs: Vec<_> = labels
+                .iter()
+                .filter(|(name, pos)| name == "alpha" && pos.x > 180.0)
+                .map(|(_, pos)| *pos)
+                .collect();
+            assert_eq!(dirs.len(), 2, "{labels:?}");
+            let arrow = egui::pos2(198.0, dirs[0].y);
+            click(&mut desk, arrow, PointerButton::Primary);
+            let labels = frame(&mut desk, vec![]);
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|(name, pos)| name == "img_vs.png" && pos.y > dirs[0].y)
+                    .count(),
+                1
+            );
+            assert!(labels.iter().any(|(name, _)| name == "img_vs.png.meta"));
+            click(&mut desk, arrow, PointerButton::Primary);
+            click(&mut desk, dirs[1], PointerButton::Primary);
+            assert_eq!(
+                desk.file_selection.paths,
+                BTreeSet::from(["alpha/img_vs.png.meta".into()])
+            );
+        }
 
         for pane in Pane::ALL {
             let sibling = if pane == Pane::Files {

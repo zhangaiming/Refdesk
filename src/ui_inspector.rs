@@ -118,6 +118,7 @@ impl FileGroup {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DirectoryKey {
     pub group: Option<FileGroup>,
+    run: Option<(usize, usize)>,
     path: String,
 }
 
@@ -217,7 +218,11 @@ impl<'a> FileTree<'a> {
             } else {
                 format!("{parent}/{label}")
             };
-            let key = DirectoryKey { group, path };
+            let key = DirectoryKey {
+                group,
+                path,
+                run: None,
+            };
             let header = rows.len();
             // Children follow their directory in the virtualized row list.
             rows.push(FileRow::Directory {
@@ -261,6 +266,9 @@ impl DirectoryKey {
     }
 
     fn descendants<'a>(&'a self, files: &'a [Change]) -> impl Iterator<Item = &'a Change> + Clone {
+        let files = self.run.map_or(files, |(start, end)| {
+            files.get(start..end).unwrap_or_default()
+        });
         files.iter().filter(|file| {
             self.group.is_none_or(|group| FileGroup::of(file) == group)
                 && file
@@ -280,6 +288,7 @@ impl DirectoryKey {
                     break;
                 }
                 dirs.insert(DirectoryKey {
+                    run: None,
                     group: self.group,
                     path: parent.to_owned(),
                 });
@@ -289,11 +298,72 @@ impl DirectoryKey {
     }
 
     fn expand_subtree(&self, folded: &mut FoldedDirectories) {
+        if self.run.is_some() {
+            Arc::make_mut(folded).remove(self);
+            return;
+        }
         let prefix = format!("{}/", self.path);
         Arc::make_mut(folded).retain(|dir| {
             dir.group != self.group || (dir.path != self.path && !dir.path.starts_with(&prefix))
         });
     }
+}
+
+const FILE_GROUPS: [(&str, FileGroup); 5] = [
+    ("冲突", FileGroup::Conflict),
+    ("已暂存", FileGroup::Staged),
+    ("未暂存", FileGroup::Unstaged),
+    ("未修改", FileGroup::Unchanged),
+    ("已忽略", FileGroup::Ignored),
+];
+
+// Preserve ranking across recurring worktree groups and directories.
+fn ranked_rows(files: &[Change], grouped: bool, tree: bool, folder: &str) -> Vec<FileRow> {
+    fn parent(file: &Change) -> &str {
+        file.path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+    let mut rows = Vec::with_capacity(files.len());
+    let mut start = 0;
+    for section in files.chunk_by(|a, b| !grouped || FileGroup::of(a) == FileGroup::of(b)) {
+        let group = grouped.then(|| FileGroup::of(&section[0]));
+        let header = rows.len();
+        if let Some(group) = group {
+            let (name, _) = FILE_GROUPS.into_iter().find(|(_, g)| *g == group).unwrap();
+            rows.push(FileRow::Group {
+                name,
+                group,
+                count: section.len(),
+                end: 0,
+            });
+        }
+        for run in section.chunk_by(|a, b| !tree || parent(a) == parent(b)) {
+            let path = parent(&run[0]);
+            let nested = tree && !path.is_empty() && path != folder;
+            if nested {
+                rows.push(FileRow::Directory {
+                    key: DirectoryKey {
+                        group,
+                        path: path.into(),
+                        run: Some((start, start + run.len())),
+                    },
+                    label: relative_file_path(path, folder).into(),
+                    depth: 0,
+                    end: rows.len() + 1 + run.len(),
+                });
+            }
+            rows.extend(
+                run.iter()
+                    .cloned()
+                    .map(|file| FileRow::File(file, usize::from(nested))),
+            );
+            start += run.len();
+        }
+        let end = rows.len();
+        if let FileRow::Group { end: limit, .. } = &mut rows[header] {
+            *limit = end;
+        }
+    }
+    rows
 }
 
 fn listing_rows(files: &[Change], grouped: bool, tree: bool, folder: &str) -> Vec<FileRow> {
@@ -330,13 +400,7 @@ fn listing_rows(files: &[Change], grouped: bool, tree: bool, folder: &str) -> Ve
         }
     };
     if grouped {
-        for section in [
-            ("冲突", FileGroup::Conflict),
-            ("已暂存", FileGroup::Staged),
-            ("未暂存", FileGroup::Unstaged),
-            ("未修改", FileGroup::Unchanged),
-            ("已忽略", FileGroup::Ignored),
-        ] {
+        for section in FILE_GROUPS {
             append(Some(section));
         }
     } else {
@@ -352,7 +416,13 @@ pub(crate) struct FileListing {
 }
 impl FileListing {
     pub fn new(files: std::sync::Arc<Vec<Change>>, key: &crate::file_browser::SearchKey) -> Self {
-        let rows = listing_rows(&files, key.grouped, key.options.tree, &key.folder);
+        let rows = if key.options.fuzzy_active(&key.query)
+            && key.options.fuzzy_sort == crate::file_browser::Sort::Grouped
+        {
+            ranked_rows(&files, key.grouped, key.options.tree, &key.folder)
+        } else {
+            listing_rows(&files, key.grouped, key.options.tree, &key.folder)
+        };
         let mut directories = HashMap::<String, Vec<usize>>::new();
         if !key.options.tree {
             for (i, file) in files.iter().enumerate() {
@@ -465,9 +535,15 @@ impl FileSelection {
             .is_some_and(|path| path.starts_with(&prefix))
     }
 
-    fn prune_directories(&mut self) {
-        self.directories
-            .retain(|key| Self::has_selected_child(&self.paths, key));
+    fn prune_directories(&mut self, files: &[Change]) {
+        self.directories.retain(|key| {
+            if key.run.is_some() {
+                key.descendants(files)
+                    .any(|file| self.paths.contains(&file.path))
+            } else {
+                Self::has_selected_child(&self.paths, key)
+            }
+        });
     }
 
     fn directory_selected(&self, key: &DirectoryKey) -> bool {
@@ -489,7 +565,7 @@ impl FileSelection {
     }
 
     pub(crate) fn move_directories(&mut self, area: Area) {
-        self.prune_directories();
+        self.prune_directories(&[]);
         self.directories = std::mem::take(&mut self.directories)
             .into_iter()
             .map(|mut key| {
@@ -513,7 +589,7 @@ impl FileSelection {
             for file in key.descendants(files) {
                 self.paths.remove(&file.path);
             }
-            self.prune_directories();
+            self.prune_directories(files);
         } else {
             self.directories.insert(key.clone());
             self.paths
@@ -1425,7 +1501,7 @@ pub(crate) fn file_toolbar(
                 (
                     Grouped,
                     if fuzzy {
-                        "相关度（按变更分组）"
+                        "相关度"
                     } else {
                         "按变更分组"
                     },
@@ -1950,7 +2026,7 @@ impl FileRows<'_> {
             selection
                 .paths
                 .retain(|path| available.contains(path.as_str()));
-            selection.prune_directories();
+            selection.prune_directories(files);
         }
         if shortcuts && !crate::shortcuts::editing(ui) && !selection.paths.is_empty() {
             use crate::shortcuts::pressed;
@@ -2105,7 +2181,12 @@ impl FileRows<'_> {
                                 name, group, count, ..
                             } => {
                                 let response = ui
-                                    .interact(rect, collapsed_groups_id.with(name), Sense::click())
+                                    .interact(
+                                        rect,
+                                        collapsed_groups_id
+                                            .with((name, entries.source_index(index))),
+                                        Sense::click(),
+                                    )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
@@ -2184,7 +2265,8 @@ impl FileRows<'_> {
                                 let folded = folded_dirs.contains(key);
                                 let response = ui.interact(
                                     rect,
-                                    ui.id().with(("file-dir", root, key.group, &key.path)),
+                                    ui.id()
+                                        .with(("file-dir", root, key.group, &key.path, key.run)),
                                     Sense::click(),
                                 );
                                 response.widget_info(|| {
@@ -2446,7 +2528,7 @@ impl FileRows<'_> {
                                     selection.paths.insert(file.path.clone());
                                     chosen = Some(file.clone());
                                 } else {
-                                    selection.prune_directories();
+                                    selection.prune_directories(files);
                                 }
                             } else {
                                 selection.select_single(file);
@@ -2750,9 +2832,112 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_tree_keeps_exact_names_first_across_worktree_groups() {
+        let mut exact = change("z/IMG_VS.PNG", Area::Unstaged);
+        exact.code = '=';
+        let files = [
+            change("a/img_vs.png.meta", Area::Staged),
+            exact,
+            change("b/img_vs.png", Area::Staged),
+        ];
+        let mut key = crate::file_browser::SearchKey {
+            query: "img_vs.png".into(),
+            folder: String::new(),
+            grouped: true,
+            options: crate::file_browser::Options {
+                tree: true,
+                ..Default::default()
+            },
+        };
+        let paths = crate::file_browser::Paths::new(&files, &[]);
+        let order = |key: &crate::file_browser::SearchKey| {
+            key.search(&paths, || false)
+                .unwrap()
+                .listing
+                .rows
+                .into_iter()
+                .filter_map(|row| match row {
+                    FileRow::File(file, _) => Some(file.path),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&key),
+            ["b/img_vs.png", "z/IMG_VS.PNG", "a/img_vs.png.meta"]
+        );
+        key.options.tree = false;
+        assert_eq!(
+            order(&key),
+            ["b/img_vs.png", "z/IMG_VS.PNG", "a/img_vs.png.meta"]
+        );
+        key.options.tree = true;
+        key.query.clear();
+        assert_eq!(order(&key), ["a/img_vs.png.meta", "b/img_vs.png"]);
+    }
+
+    #[test]
+    fn ranked_directory_runs_fold_and_select_independently() {
+        let files = [
+            "scope/a/img_vs.png",
+            "scope/b/img_vs.png",
+            "scope/a/img_vs.png.meta",
+            "scope/a/img_vs_bg.png",
+        ]
+        .map(|path| change(path, Area::Commit));
+        let rows = ranked_rows(&files, false, true, "scope");
+        let [
+            FileRow::Directory {
+                key: first, label, ..
+            },
+            FileRow::File(_, 1),
+            FileRow::Directory { label: middle, .. },
+            FileRow::File(_, 1),
+            FileRow::Directory { key: last, .. },
+            FileRow::File(_, 1),
+            FileRow::File(_, 1),
+        ] = rows.as_slice()
+        else {
+            panic!("expected three runs")
+        };
+        assert_eq!((label.as_str(), middle.as_str()), ("a", "b"));
+        let mut selection = FileSelection::default();
+        selection.select_directory(last, &files, false);
+        assert_eq!(
+            selection.paths,
+            BTreeSet::from([files[2].path.clone(), files[3].path.clone()])
+        );
+        assert!(!selection.directory_selected(first));
+        selection.select_directory(first, &files, true);
+        selection.select_directory(first, &files, true);
+        assert!(!selection.directory_selected(first));
+        assert!(selection.directory_selected(last));
+        let mut folded = Default::default();
+        first.fold_subtree(&files, &mut folded);
+        last.fold_subtree(&files, &mut folded);
+        last.expand_subtree(&mut folded);
+        assert_eq!(*folded, BTreeSet::from([first.clone()]));
+        let listing = FileListing {
+            files: Arc::new(files.to_vec()),
+            rows,
+            directories: Default::default(),
+        };
+        let mut visibility = RowVisibility::default();
+        let visible = visibility.rows(&listing, 1, &folded, &[]);
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|row| matches!(row, FileRow::File(..)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
     fn recursive_folding_changes_only_the_clicked_directory_in_its_group() {
         let staged = Some(FileGroup::Staged);
         let key = |group, path: &str| DirectoryKey {
+            run: None,
             group,
             path: path.into(),
         };
@@ -2805,6 +2990,7 @@ mod tests {
             change("src/ui-extra/name.txt", Area::Staged),
         ];
         let key = DirectoryKey {
+            run: None,
             group: Some(FileGroup::Staged),
             path: "src/ui".into(),
         };
@@ -2825,6 +3011,7 @@ mod tests {
         let mut selection = FileSelection::default();
         selection.select_directory(&key, &listing.files, false);
         let nested = DirectoryKey {
+            run: None,
             group: key.group,
             path: "src/ui/nested".into(),
         };
@@ -2876,6 +3063,7 @@ mod tests {
             change("d.txt", area),
         ];
         let key = DirectoryKey {
+            run: None,
             group: Some(FileGroup::Unstaged),
             path: "src".into(),
         };
@@ -2931,6 +3119,7 @@ mod tests {
             && client == "客户端/ui" && server == "服务端" && tools == "tools/bin"));
 
         let folded = Arc::new(BTreeSet::from([DirectoryKey {
+            run: None,
             group: None,
             path: chain.into(),
         }]));
@@ -2948,6 +3137,7 @@ mod tests {
             change("文档/z.rs", Area::Unstaged),
         ];
         let folded = Arc::new(BTreeSet::from([DirectoryKey {
+            run: None,
             group: Some(FileGroup::Staged),
             path: "文档/库".into(),
         }]));
@@ -3311,9 +3501,9 @@ mod tests {
         assert!(matches!(
             rows.as_slice(),
             [
-                FileRow::Group { group: FileGroup::Staged, count: 1, .. },
                 FileRow::Group { group: FileGroup::Unstaged, count: 1, .. },
                 FileRow::File(file, _),
+                FileRow::Group { group: FileGroup::Staged, count: 1, .. },
             ] if file.path == "src/lib.rs"
         ));
     }
